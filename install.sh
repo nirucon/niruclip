@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION=0.3.0
+VERSION="0.14.0"
 REPO=${NIRUCLIP_REPO:-nirucon/niruclip}
 PREFIX=${NIRUCLIP_PREFIX:-$HOME/.local}
 BINDIR=$PREFIX/bin
@@ -52,6 +52,7 @@ else
   expected=$(awk '$2 == "niruclip" {print $1}' "$tmp/SHA256SUMS")
   [ "${#expected}" = 64 ] || die 'missing checksum for niruclip'
   [ "$(sha256 "$tmp/niruclip")" = "$expected" ] || die 'niruclip checksum mismatch'
+  chmod 755 "$tmp/niruclip"
   [ "$("$tmp/niruclip" --version)" = "NIRUCLIP $tag" ] || die 'release reports the wrong version'
   install_one "$tmp/niruclip"
 fi
