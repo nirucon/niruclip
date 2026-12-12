@@ -286,7 +286,29 @@ pub struct Text {
     font: FontArc,
     /// For symbols the main font lacks (▶ ❚ − ✓ …).
     fallback: Option<FontArc>,
+    /// Nirufont Icons, for a Nirufont icon the main font lacks (a font the
+    /// user chose); looked up the first time one is drawn.
+    icons: Option<Option<FontArc>>,
     glyphs: HashMap<(char, u32), Glyph>,
+}
+
+/// True for a codepoint of Nirufont's icons: Supplementary Private Use
+/// Area-B, Outline from U+100000, Solid at the same codepoint + 0x8000.
+pub fn is_nirufont_icon(ch: char) -> bool {
+    (0x10_0000..=0x10_FFFD).contains(&u32::from(ch))
+}
+
+/// Nirufont Icons when fontconfig has it (the file must hold the icons:
+/// fc-match always answers with some font).
+fn load_icons() -> Option<FontArc> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", "Nirufont Icons:style=Outline"])
+        .output()
+        .ok()?;
+    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    FontArc::try_from_vec(std::fs::read(p).ok()?)
+        .ok()
+        .filter(|f| f.glyph_id('\u{100000}').0 != 0)
 }
 
 struct Glyph {
@@ -322,6 +344,7 @@ impl Text {
         Ok(Self {
             font: load_font(path)?,
             fallback,
+            icons: None,
             glyphs: HashMap::new(),
         })
     }
@@ -332,6 +355,7 @@ impl Text {
         Some(Self {
             font,
             fallback: None,
+            icons: Some(None),
             glyphs: HashMap::new(),
         })
     }
@@ -341,13 +365,39 @@ impl Text {
         ch.is_whitespace() || self.font.glyph_id(ch).0 != 0
     }
 
-    fn glyph(&mut self, ch: char, size: u32) -> &Glyph {
-        let mut font = self.font.clone();
-        if font.glyph_id(ch).0 == 0 && !ch.is_whitespace() {
-            if let Some(f) = self.fallback.as_ref().filter(|f| f.glyph_id(ch).0 != 0) {
-                font = f.clone();
-            }
+    /// The font that draws `ch`: the main font, else Nirufont Icons for a
+    /// Nirufont icon, else the symbol fallback; `None` when none has it.
+    fn font_for(&mut self, ch: char) -> Option<FontArc> {
+        if ch.is_whitespace() || self.font.glyph_id(ch).0 != 0 {
+            return Some(self.font.clone());
         }
+        if is_nirufont_icon(ch) {
+            return self
+                .icons
+                .get_or_insert_with(load_icons)
+                .as_ref()
+                .filter(|f| f.glyph_id(ch).0 != 0)
+                .cloned();
+        }
+        self.fallback
+            .as_ref()
+            .filter(|f| f.glyph_id(ch).0 != 0)
+            .cloned()
+    }
+
+    /// `icon` (a Nirufont icon) as text when it can be drawn, else `old`,
+    /// the glyph or text shown before Nirufont. Checked per glyph, so a
+    /// computer without Nirufont looks as it did.
+    pub fn icon_or(&mut self, icon: char, old: &str) -> String {
+        if self.font_for(icon).is_some() {
+            icon.to_string()
+        } else {
+            old.to_string()
+        }
+    }
+
+    fn glyph(&mut self, ch: char, size: u32) -> &Glyph {
+        let font = self.font_for(ch).unwrap_or_else(|| self.font.clone());
         self.glyphs.entry((ch, size)).or_insert_with(|| {
             let scale = PxScale::from(size as f32);
             let scaled = font.as_scaled(scale);
@@ -477,7 +527,7 @@ pub fn font_path(preferred: Option<&str>) -> Option<String> {
         .args([
             "-f",
             "%{file}",
-            "Noto Sans,DejaVu Sans,Liberation Sans:style=Regular",
+            "Nirufont Sans,Noto Sans,DejaVu Sans,Liberation Sans:style=Regular",
         ])
         .output()
     {
@@ -487,6 +537,7 @@ pub fn font_path(preferred: Option<&str>) -> Option<String> {
         }
     }
     [
+        "/usr/local/share/fonts/nirufont/NirufontSans-Regular.ttf",
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -509,6 +560,28 @@ fn load_font(path: Option<&str>) -> Result<FontArc, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icon_falls_back_to_the_old_glyph_without_nirufont() {
+        let Ok(mut tx) = Text::new(None) else {
+            eprintln!("no font installed: skipped");
+            return;
+        };
+        let nirufont = tx.font.glyph_id('\u{100000}').0 != 0;
+        let icons = load_icons().is_some();
+        let play = tx.icon_or(nirufont_icons::PLAY, "▶");
+        if nirufont || icons {
+            assert_eq!(play, nirufont_icons::PLAY.to_string());
+        } else {
+            assert_eq!(play, "▶");
+        }
+        // A font of its own (a family's name in the picker) never takes icons
+        // from elsewhere.
+        if let Some(path) = font_path(None).filter(|_| !nirufont) {
+            let mut own = Text::from_file(std::path::Path::new(&path)).unwrap();
+            assert_eq!(own.icon_or(nirufont_icons::PLAY, "▶"), "▶");
+        }
+    }
 
     #[test]
     fn mixing_is_exact_at_the_ends() {

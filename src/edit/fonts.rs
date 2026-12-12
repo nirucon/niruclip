@@ -13,7 +13,8 @@ pub struct Family {
     pub file: PathBuf,
 }
 
-/// Every font family, sorted by name, without symbol and emoji fonts.
+/// Every font family without symbol and emoji fonts: the Nirufont families
+/// first (Sans, Mono, Mono Lig, then the others), then the rest by name.
 pub fn families() -> Vec<Family> {
     let Ok(out) = Command::new("fc-list")
         .args([":", "family", "style", "file"])
@@ -56,10 +57,32 @@ fn parse_list(text: &str) -> Vec<Family> {
             *entry = (name, PathBuf::from(file), true);
         }
     }
-    map.into_values()
+    let mut list: Vec<Family> = map
+        .into_values()
         .map(|(name, file, _)| Family { name, file })
-        .collect()
+        .collect();
+    // A stable sort keeps the rest in name order.
+    list.sort_by_key(|f| nirufont_rank(&f.name));
+    list
 }
+
+/// The order of the Nirufont families in the list (they come first); every
+/// other family ranks after them.
+fn nirufont_rank(name: &str) -> u8 {
+    match name {
+        "Nirufont Sans" => 0,
+        "Nirufont Mono" => 1,
+        "Nirufont Mono Lig" => 2,
+        n if n.starts_with("Nirufont ") => 3,
+        _ => 4,
+    }
+}
+
+/// The desktop's usual sans font: Nirufont Sans, then the fonts used before
+/// it. Nirufont Sans has no italic, so an italic title takes the next family
+/// with a real italic instead of an upright Nirufont.
+const DESKTOP: &str = "Nirufont Sans,Noto Sans,DejaVu Sans,Liberation Sans";
+const DESKTOP_ITALIC: &str = "Noto Sans,DejaVu Sans,Liberation Sans";
 
 /// The font file for a family and style (0..3), cached. An empty family is
 /// the desktop's usual sans font.
@@ -71,10 +94,10 @@ pub fn file(family: &str, style: u8) -> Option<PathBuf> {
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return hit;
     }
-    let base = if family.is_empty() {
-        "Noto Sans,DejaVu Sans,Liberation Sans"
-    } else {
-        family
+    let base = match (family.is_empty(), style.min(3) >= 2) {
+        (true, false) => DESKTOP,
+        (true, true) => DESKTOP_ITALIC,
+        (false, _) => family,
     };
     let pattern = format!("{base}:style={}", STYLES[style.min(3) as usize]);
     let found = Command::new("fc-match")
@@ -133,5 +156,33 @@ mod tests {
         let names: Vec<&str> = list.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["DejaVu Sans", "Fixed", "Noto Sans"]);
         assert_eq!(list[0].file, PathBuf::from("/f/DejaVuSans.ttf"));
+    }
+
+    #[test]
+    fn the_nirufont_families_come_first_and_the_icons_are_left_out() {
+        let text = "\
+/f/DejaVuSans.ttf: DejaVu Sans:style=Book
+/f/NirufontMono-Regular.ttf: Nirufont Mono:style=Regular
+/f/NirufontIcons-Outline.ttf: Nirufont Icons:style=Outline
+/f/NirufontElderfutharkLine-Regular.ttf: Nirufont Elderfuthark Line:style=Regular
+/f/NirufontSans-Bold.ttf: Nirufont Sans:style=Bold
+/f/NirufontSans-Regular.ttf: Nirufont Sans:style=Regular
+/f/Arimo.ttf: Arimo:style=Regular
+/f/NirufontMonoLig-Regular.ttf: Nirufont Mono Lig:style=Regular
+";
+        let list = parse_list(text);
+        let names: Vec<&str> = list.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Nirufont Sans",
+                "Nirufont Mono",
+                "Nirufont Mono Lig",
+                "Nirufont Elderfuthark Line",
+                "Arimo",
+                "DejaVu Sans",
+            ]
+        );
+        assert_eq!(list[0].file, PathBuf::from("/f/NirufontSans-Regular.ttf"));
     }
 }

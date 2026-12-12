@@ -1,6 +1,6 @@
 [package]
 name = "niruclip"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT"
@@ -13,6 +13,7 @@ toml = "0.8"
 libc = "0.2"
 x11rb = { version = "0.13", features = ["shm", "composite", "damage"] }
 ab_glyph = "0.2"
+nirufont-icons = { git = "https://github.com/nirucon/nirufont", tag = "v0.1.0" }
 
 [profile.release]
 lto = true

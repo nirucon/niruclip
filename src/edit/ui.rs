@@ -8,6 +8,7 @@ use super::mpv::{self, Mpv, Timeline};
 use super::project::{AudioClip, Clip, History, Media, Project, Transition, PIP_BORDERS};
 use super::record::{self, Recording};
 use super::{analyze, probe, Settings, Theme};
+use nirufont_icons as nf;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -5416,6 +5417,14 @@ fn button(
     primary: bool,
 ) -> i32 {
     let size = (s as u32 * 9 / 10).max(10);
+    // A button that is one Nirufont icon (the transport) draws it a third
+    // larger: the icons sit inside the text's height, smaller than the old
+    // symbol glyphs.
+    let mut chars = label.chars();
+    let size = match (chars.next(), chars.next()) {
+        (Some(c), None) if super::gfx::is_nirufont_icon(c) => size * 4 / 3,
+        _ => size,
+    };
     let w = p.tx.width(label, size) + s;
     let h = s * 17 / 10;
     let bg = if primary { t.accent } else { t.raised };
@@ -5527,12 +5536,13 @@ fn draw_top(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     let mut x = s;
     p.tx.draw(&mut p.cv, x, y + s / 5, "NIRUCLIP", t.size, t.accent);
     x += p.tx.width("NIRUCLIP", t.size) + s * 3 / 2;
+    let record = format!("{} Record", p.tx.icon_or(nf::solid(nf::RECORD), "●"));
     for (label, a) in [
         ("Open", Action::Open),
         ("Import", Action::Import),
         ("Music", Action::Music),
         ("Save", Action::Save),
-        ("● Record", Action::Record),
+        (record.as_str(), Action::Record),
         ("Film…", Action::Film),
     ] {
         x += button(p, t, x, y, label, a, s, false) + s / 2;
@@ -5683,7 +5693,12 @@ fn draw_bin(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             p.cv.image(tx, ty, tw, th, f, th_set.width as i32, THUMB_H as i32);
         } else {
             p.cv.fill(tx, ty, tw, th, t.raised);
-            let icon = if m.has_video { "▶" } else { "♪" };
+            let icon = if m.has_video {
+                p.tx.icon_or(nf::PLAY, "▶")
+            } else {
+                p.tx.icon_or(nf::MUSIC_NOTE, "♪")
+            };
+            let icon = icon.as_str();
             p.tx.draw(
                 &mut p.cv,
                 tx + tw / 2 - s / 3,
@@ -6042,12 +6057,16 @@ fn draw_center(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     let bw = s * 9;
     let x0 = cx - (bw * 3 + s * 2) / 2;
     button(p, t, x0, y, "Open…  Ctrl+O", Action::Open, s, true);
+    let record = format!(
+        "{} Record…  Ctrl+R",
+        p.tx.icon_or(nf::solid(nf::RECORD), "●")
+    );
     button(
         p,
         t,
         x0 + 2 * (bw + s),
         y,
-        "● Record…  Ctrl+R",
+        &record,
         Action::Record,
         s,
         false,
@@ -6131,13 +6150,21 @@ fn draw_transport(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     p.cv.fill(r.x, r.y, r.w, 1, t.border);
     let y = r.y + (r.h - s * 17 / 10) / 2;
     let mut x = r.x + s / 2;
-    let play = if st.playing { "❚❚" } else { "▶" };
+    let play = if st.playing {
+        p.tx.icon_or(nf::solid(nf::PAUSE), "❚❚")
+    } else {
+        p.tx.icon_or(nf::solid(nf::PLAY), "▶")
+    };
+    let go_start = p.tx.icon_or(nf::solid(nf::PREV), "|◀");
+    let prev_cut = p.tx.icon_or(nf::solid(nf::SEEK_BACK), "◀◀");
+    let next_cut = p.tx.icon_or(nf::solid(nf::SEEK_FORWARD), "▶▶");
+    let go_end = p.tx.icon_or(nf::solid(nf::NEXT), "▶|");
     for (label, a, primary) in [
-        ("|◀", Action::GoStart, false),
-        ("◀◀", Action::PrevCut, false),
-        (play, Action::Play, true),
-        ("▶▶", Action::NextCut, false),
-        ("▶|", Action::GoEnd, false),
+        (&go_start, Action::GoStart, false),
+        (&prev_cut, Action::PrevCut, false),
+        (&play, Action::Play, true),
+        (&next_cut, Action::NextCut, false),
+        (&go_end, Action::GoEnd, false),
     ] {
         x += button(p, t, x, y, label, a, s, primary) + s / 4;
     }
@@ -6148,8 +6175,9 @@ fn draw_transport(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     let tw = p.tx.width(&time, t.size);
     p.tx.draw(&mut p.cv, x, y + s / 5, &time, t.size, t.foreground);
     x += tw + s;
+    let looping = format!("{} Loop", p.tx.icon_or(nf::LOOP, "↻"));
     for (label, a, on) in [
-        ("↻ Loop", Action::Loop, st.looping),
+        (looping.as_str(), Action::Loop, st.looping),
         ("Snap", Action::Snap, st.snapping),
         ("Full", Action::FullScreen, false),
     ] {
@@ -6379,11 +6407,12 @@ fn draw_timeline(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             let ov = st.project.overlap(i);
             let tw = ((ov * st.zoom) as i32).max(6);
             p.cv.blend(x0, vy, tw, vh, t.warning, 110);
+            let swap = p.tx.icon_or(nf::SWAP, "⇄");
             p.tx.draw(
                 &mut p.cv,
                 x0 + 2,
                 vy + vh - s * 5 / 4,
-                "⇄",
+                &swap,
                 small,
                 t.background,
             );
@@ -6880,12 +6909,13 @@ fn draw_browser(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
         }
         let marked = b.marked.contains(&e.path);
         let icon = if e.dir {
-            "▸"
+            p.tx.icon_or(nf::CHEVRON_RIGHT, "▸")
         } else if marked {
-            "✓"
+            p.tx.icon_or(nf::CHECK, "✓")
         } else {
-            " "
+            " ".to_string()
         };
+        let icon = icon.as_str();
         p.tx.draw(
             &mut p.cv,
             row.x + s / 2,
@@ -6994,14 +7024,12 @@ fn draw_export(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
         if i == f.format {
             p.cv.round(row.x, row.y, row.w, row.h - 2, s / 3, t.selected);
         }
-        p.tx.draw(
-            &mut p.cv,
-            row.x + s / 2,
-            y + s / 5,
-            if i == f.format { "●" } else { "○" },
-            t.size,
-            t.accent,
-        );
+        let mark = if i == f.format {
+            p.tx.icon_or(nf::RADIO_ON, "●")
+        } else {
+            p.tx.icon_or(nf::RADIO_OFF, "○")
+        };
+        p.tx.draw(&mut p.cv, row.x + s / 2, y + s / 5, &mark, t.size, t.accent);
         p.tx.draw(
             &mut p.cv,
             row.x + s * 2,
@@ -7243,7 +7271,11 @@ fn draw_record(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
         r.w - 2 * s,
     );
     let by = r.y + r.h - s * 5 / 2;
-    let label = "● Start recording  Enter";
+    let label = format!(
+        "{} Start recording  Enter",
+        p.tx.icon_or(nf::solid(nf::RECORD), "●")
+    );
+    let label = label.as_str();
     let size9 = (s as u32 * 9 / 10).max(10);
     let aw = p.tx.width(label, size9) + s;
     button(

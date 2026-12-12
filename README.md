@@ -71,7 +71,8 @@ sources are never changed. See [Editing](#editing).
 - X11 (Debian, Arch and Void glibc, x86_64). The released binary is a static
   x86_64 musl build.
 - `ffmpeg` (with `ffprobe`), `slop` for region capture, `xrandr`.
-- For the editor: `mpv` (the preview) and a TrueType font (DejaVu or Noto);
+- For the editor: `mpv` (the preview) and a TrueType font (Nirufont Sans, the
+  NIRUX font, or DejaVu or Noto as a fallback);
   `nirudictate` with a speech model for captions.
 - For camera and microphone: a V4L2 camera, `v4l2-ctl` (`v4l-utils`) and
   PipeWire's PulseAudio interface.
@@ -261,9 +262,10 @@ set them in one step: heading, name tag, subtitle bar, lower third, neon
 heading, marker, pop heading and typewriter. A title can sit in one of
 nine places or anywhere you drag it.
 
-**Titles**: any font installed on the computer (the list shows each name
-in its own letters; a font without the letters of the text falls back to
-the usual one), regular, bold, italic or bold italic, eight colours, a box
+**Titles**: any font installed on the computer (the Nirufont families come
+first in the list, which shows each name in its own letters; a font without
+the letters of the text falls back to the usual one, Nirufont Sans or the
+old Noto Sans, DejaVu Sans or Liberation Sans), regular, bold, italic or bold italic, eight colours, a box
 behind, an outline, a shadow or plain, nine places, a size, when it starts
 and how long it lasts, and a fade. Templates set a heading, a name tag or a
 subtitle bar in one go. Several lines are written with `|`. A title card

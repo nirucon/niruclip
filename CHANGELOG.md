@@ -3,7 +3,28 @@
 All notable changes to NIRUCLIP. Earlier releases are described in their
 GitHub release notes and commit messages.
 
-## 0.14.0 (unreleased)
+## 0.15.0 (2026-12-12)
+
+### Changed
+- **Nirufont** is the default font. The editor's interface font is matched
+  as `Nirufont Sans,Noto Sans,DejaVu Sans,Liberation Sans`, so a computer
+  without Nirufont looks as before; the `[font]` settings still apply.
+- A title with the desktop font (no font chosen) is drawn in Nirufont Sans in
+  the preview and the export. Nirufont Sans has no italic, so an italic or
+  bold italic title keeps the next family with a real italic (Noto Sans,
+  DejaVu Sans, Liberation Sans). Projects that name a font are unchanged.
+- The title font list shows the Nirufont families first (Sans, Mono, Mono
+  Lig, then the rune fonts); Nirufont Icons is left out like other icon fonts.
+- Icons from Nirufont where the editor showed symbols: the transport (start,
+  previous cut, play and pause, next cut, end, drawn a third larger and
+  Solid), Loop, Record, the media thumbnails without a picture, the file
+  browser's folder and check marks, the export format choice and the
+  transition mark. Each icon is checked against the font that draws it
+  (Nirufont Icons fills in for a font of your own); without Nirufont the old
+  symbols are drawn as before.
+- New dependency: `nirufont-icons` (the Nirufont 0.1.0 icon map).
+
+## 0.14.0 (2026-11-26)
 
 ### Added
 - **Window content capture**: `--window-id ID` records one X window's own
