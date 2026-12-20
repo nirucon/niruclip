@@ -8,18 +8,18 @@
 
 // Drawing calls take a position, a size and colours.
 #![allow(clippy::too_many_arguments)]
-mod analyze;
-mod browser;
-mod export;
-mod fonts;
-mod gfx;
-mod job;
-mod media;
-mod mpv;
-mod probe;
-mod project;
-mod record;
-mod ui;
+pub(crate) mod analyze;
+pub(crate) mod browser;
+pub(crate) mod export;
+pub(crate) mod fonts;
+pub(crate) mod gfx;
+pub(crate) mod job;
+pub(crate) mod media;
+pub(crate) mod mpv;
+pub(crate) mod probe;
+pub(crate) mod project;
+pub(crate) mod record;
+pub(crate) mod ui;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
