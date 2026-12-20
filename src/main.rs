@@ -1,6 +1,10 @@
+mod annotate;
 mod camera;
 mod edit;
+mod input;
 mod mic;
+mod replay;
+mod segment;
 mod sound;
 mod window;
 
@@ -30,6 +34,18 @@ const TERMINAL_STATES: &[&str] = &["finished", "failed", "interrupted", "cancell
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static PAUSE: AtomicBool = AtomicBool::new(false);
 static RESUME: AtomicBool = AtomicBool::new(false);
+/// The recording (or the one being recovered) is sound only: its files are
+/// validated by their first audio stream instead of a video stream.
+static AUDIO_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// The stream a recording's files must have to be usable.
+fn first_stream() -> &'static str {
+    if AUDIO_ONLY.load(Ordering::SeqCst) {
+        "a:0"
+    } else {
+        "v:0"
+    }
+}
 
 extern "C" fn on_signal(signal: libc::c_int) {
     SIGNAL.store(signal, Ordering::SeqCst);
@@ -49,6 +65,8 @@ enum Mode {
     Region,
     Window,
     WebcamOnly,
+    /// Sound only (a podcast): the microphone, the desktop or both.
+    Audio,
 }
 
 impl Mode {
@@ -58,6 +76,7 @@ impl Mode {
             "region" => Ok(Self::Region),
             "window" => Ok(Self::Window),
             "webcam-only" => Ok(Self::WebcamOnly),
+            "audio" | "audio-only" => Ok(Self::Audio),
             _ => Err(format!("invalid mode: {value}")),
         }
     }
@@ -68,7 +87,13 @@ impl Mode {
             Self::Region => "region",
             Self::Window => "window",
             Self::WebcamOnly => "webcam-only",
+            Self::Audio => "audio",
         }
+    }
+
+    /// A mode that records a picture of the screen.
+    fn records_screen(self) -> bool {
+        matches!(self, Self::Full | Self::Region | Self::Window)
     }
 }
 
@@ -400,7 +425,33 @@ struct Options {
     status: bool,
     version: bool,
     help: bool,
+    /// Sound only: the voice treatment on the microphone (on by default).
+    voice: bool,
+    /// Keys and clicks shown on the screen while recording.
+    show_keys: input::KeysShown,
+    show_clicks: bool,
+    /// Keep the cursor and the clicks beside the recording (for auto zoom).
+    track_input: bool,
+    /// Make a copy that zooms in where the clicks are, after saving.
+    zoom_clicks: bool,
+    /// Blur what is behind the person on the camera, in a copy made after
+    /// saving (the camera goes on its own track for it).
+    camera_blur: bool,
+    /// `--blur-background FILE`: make that copy of a file.
+    blur_background: Option<PathBuf>,
+    /// The annotate key while recording; None grabs nothing.
+    annotate_key: Option<String>,
+    /// `--annotate [on|off|toggle]`.
+    annotate: Option<String>,
+    /// `--replay start|save|stop|toggle|status`.
+    replay: Option<String>,
+    replay_seconds: u32,
+    replay_audio: String,
+    replay_key: Option<String>,
 }
+
+const ANNOTATE_KEY: &str = "super+alt+a";
+const REPLAY_KEY: &str = "super+alt+Print";
 
 impl Default for Options {
     fn default() -> Self {
@@ -449,6 +500,19 @@ impl Default for Options {
             status: false,
             version: false,
             help: false,
+            voice: true,
+            show_keys: input::KeysShown::Off,
+            show_clicks: false,
+            track_input: true,
+            zoom_clicks: false,
+            camera_blur: false,
+            blur_background: None,
+            annotate_key: Some(ANNOTATE_KEY.into()),
+            annotate: None,
+            replay: None,
+            replay_seconds: 30,
+            replay_audio: "desktop".into(),
+            replay_key: Some(REPLAY_KEY.into()),
         }
     }
 }
@@ -560,6 +624,18 @@ struct Profile {
     /// `burned`, `separate` or `both`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_track: Option<String>,
+    /// Sound only: the voice treatment on the microphone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice: Option<bool>,
+    /// `off`, `shortcuts` or `all`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_keys: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_clicks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zoom_clicks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_blur: Option<bool>,
 }
 
 impl Profile {
@@ -584,6 +660,11 @@ impl Profile {
             camera_mirror: self.camera_mirror.or(base.camera_mirror),
             camera_border: self.camera_border.or(base.camera_border),
             camera_track: self.camera_track.or(base.camera_track),
+            voice: self.voice.or(base.voice),
+            show_keys: self.show_keys.or(base.show_keys),
+            show_clicks: self.show_clicks.or(base.show_clicks),
+            zoom_clicks: self.zoom_clicks.or(base.zoom_clicks),
+            camera_blur: self.camera_blur.or(base.camera_blur),
         }
     }
 }
@@ -629,6 +710,30 @@ struct Config {
     camera_reopen_autosuspend: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_steady_framerate: Option<bool>,
+    /// Keep the cursor and clicks beside screen recordings (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track_input: Option<bool>,
+    /// Defaults for every recording; a profile or an option overrides them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_keys: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_clicks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zoom_clicks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_blur: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice: Option<bool>,
+    /// The annotate key while recording (`super+alt+a`); "" or "none" off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    annotate_key: Option<String>,
+    /// The replay buffer: seconds kept (5..300), sound and save key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_key: Option<String>,
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
 }
@@ -673,6 +778,16 @@ impl Config {
             camera_reopen_attempts: None,
             camera_reopen_autosuspend: None,
             camera_steady_framerate: None,
+            track_input: None,
+            show_keys: None,
+            show_clicks: None,
+            zoom_clicks: None,
+            camera_blur: None,
+            voice: None,
+            annotate_key: None,
+            replay_seconds: None,
+            replay_audio: None,
+            replay_key: None,
             profiles: BTreeMap::new(),
         };
         for (name, profile) in builtin_profiles() {
@@ -693,6 +808,16 @@ impl Config {
             config.camera_reopen_attempts = loaded.camera_reopen_attempts;
             config.camera_reopen_autosuspend = loaded.camera_reopen_autosuspend;
             config.camera_steady_framerate = loaded.camera_steady_framerate;
+            config.track_input = loaded.track_input;
+            config.show_keys = loaded.show_keys;
+            config.show_clicks = loaded.show_clicks;
+            config.zoom_clicks = loaded.zoom_clicks;
+            config.camera_blur = loaded.camera_blur;
+            config.voice = loaded.voice;
+            config.annotate_key = loaded.annotate_key;
+            config.replay_seconds = loaded.replay_seconds;
+            config.replay_audio = loaded.replay_audio;
+            config.replay_key = loaded.replay_key;
             for (name, profile) in loaded.profiles {
                 let merged = match config.profiles.remove(&name) {
                     Some(builtin) => profile.over(builtin),
@@ -725,6 +850,12 @@ impl Config {
             camera_mirror: Some(options.camera_mirror),
             camera_border: Some(options.camera_border.clone()),
             camera_track: Some(options.camera_track.as_str().into()),
+            voice: (options.mode == Mode::Audio).then_some(options.voice),
+            show_keys: (options.show_keys != input::KeysShown::Off)
+                .then(|| options.show_keys.as_str().into()),
+            show_clicks: options.show_clicks.then_some(true),
+            zoom_clicks: options.zoom_clicks.then_some(true),
+            camera_blur: options.camera_blur.then_some(true),
         };
         self.profiles.insert(name.to_string(), profile);
         self.schema = 1;
@@ -800,6 +931,38 @@ fn builtin_profiles() -> Vec<(String, Profile)> {
             )
         },
     )
+    .chain([
+        (
+            "podcast".to_string(),
+            Profile {
+                description: Some("Sound only: the microphone, treated for speech".into()),
+                mode: Some(Mode::Audio.as_str().into()),
+                audio: Some(Audio::Mic.as_str().into()),
+                webcam: Some(Webcam::Off.as_str().into()),
+                voice: Some(true),
+                countdown: Some(3),
+                ..Profile::default()
+            },
+        ),
+        (
+            "tutorial".to_string(),
+            Profile {
+                description: Some(
+                    "Screen and microphone, keys and clicks shown, a copy that zooms to the clicks"
+                        .into(),
+                ),
+                mode: Some(Mode::Full.as_str().into()),
+                audio: Some(Audio::Mic.as_str().into()),
+                webcam: Some(Webcam::Off.as_str().into()),
+                preset: Some(Preset::Share.as_str().into()),
+                show_keys: Some("shortcuts".into()),
+                show_clicks: Some(true),
+                zoom_clicks: Some(true),
+                countdown: Some(3),
+                ..Profile::default()
+            },
+        ),
+    ])
     .collect()
 }
 
@@ -884,8 +1047,26 @@ fn apply_profile(options: &mut Options, profile: &Profile) -> Result<(), String>
     if let Some(value) = &profile.camera_track {
         options.camera_track = CameraTrack::parse(value)?;
     }
+    if let Some(value) = profile.voice {
+        options.voice = value;
+    }
+    if let Some(value) = &profile.show_keys {
+        options.show_keys = input::KeysShown::parse(value)?;
+    }
+    if let Some(value) = profile.show_clicks {
+        options.show_clicks = value;
+    }
+    if let Some(value) = profile.zoom_clicks {
+        options.zoom_clicks = value;
+    }
+    if let Some(value) = profile.camera_blur {
+        options.camera_blur = value;
+    }
     if options.mode == Mode::WebcamOnly {
         options.webcam = Webcam::Only;
+    }
+    if options.mode == Mode::Audio {
+        options.webcam = Webcam::Off;
     }
     Ok(())
 }
@@ -1777,7 +1958,7 @@ fn capture_input(resolved: &Options, display: &str) -> Result<CaptureInputs, Str
         } else {
             (None, None, None)
         };
-    let geometry = if resolved.mode == Mode::WebcamOnly {
+    let geometry = if resolved.mode == Mode::WebcamOnly || resolved.mode == Mode::Audio {
         None
     } else if let Some((width, height)) = resolved.window_size {
         Some(Geometry {
@@ -1847,6 +2028,7 @@ fn assemble_inputs(
             video_inputs += 1;
             argv.extend(camera_input(&found.device, camera_mode.as_ref()));
         }
+        Mode::Audio => {}
     }
     Ok(CaptureInputs {
         argv,
@@ -2095,6 +2277,9 @@ fn build_plan(
         "0.5".into(),
     ]);
     argv.extend(capture.argv.iter().cloned());
+    if resolved.mode == Mode::Audio {
+        return audio_plan(resolved, partial, argv);
+    }
     let screen = capture.geometry.map(|geometry| {
         let (width, height) = scaled_screen(geometry.width, geometry.height, resolved.preset);
         (geometry, width, height)
@@ -2285,6 +2470,144 @@ fn build_plan(
     finish_plan(
         resolved, capture, partial, probe, encoder, argv, filters, width, height,
     )
+}
+
+/// The microphone channels to keep, as a pan filter with its PULSE_PROP,
+/// for a multichannel source with chosen inputs.
+fn mic_pan(resolved: &Options, env: &mut Vec<(String, String)>) -> Option<String> {
+    match resolved.mic_layout {
+        Some((_, channels)) if resolved.audio == Audio::Mic || resolved.audio == Audio::Both => {
+            let prop = match std::env::var("PULSE_PROP") {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    format!("{existing} {}", mic::DONT_REMIX)
+                }
+                _ => mic::DONT_REMIX.to_string(),
+            };
+            env.push(("PULSE_PROP".to_string(), prop));
+            Some(channels.pan(resolved.audio == Audio::Both))
+        }
+        _ => None,
+    }
+}
+
+/// Sound only (`--audio-only`): the microphone, the desktop or both, each
+/// on a track of its own. The microphone is treated for speech (the
+/// editor's Voice: rumble out, light noise reduction, softer s sounds, an
+/// even level) unless `--voice off`; the untreated microphone is kept on a
+/// track too, so nothing is lost if the treatment does not suit the room.
+///
+/// Tracks: mic `Voice`, `Mic`; desktop `Desktop`; both `Mix` (the treated
+/// voice and the desktop, limited), `Mic` (untreated) and `Desktop`, the
+/// same names as a screen recording with both, so the editor treats it
+/// the same way.
+fn audio_plan(resolved: &Options, partial: &Path, mut argv: Vec<String>) -> Result<Plan, String> {
+    let mic = resolved.audio == Audio::Mic || resolved.audio == Audio::Both;
+    let desk = resolved.audio == Audio::Desktop || resolved.audio == Audio::Both;
+    if mic {
+        argv.extend([
+            "-thread_queue_size".into(),
+            INPUT_QUEUE.into(),
+            "-f".into(),
+            "pulse".into(),
+        ]);
+        if let Some((count, _)) = resolved.mic_layout {
+            argv.extend(["-channels".into(), count.to_string()]);
+        }
+        argv.extend([
+            "-i".into(),
+            resolved
+                .mic_source
+                .clone()
+                .unwrap_or_else(|| mic::DEFAULT_SOURCE.into()),
+        ]);
+    }
+    if desk {
+        argv.extend([
+            "-thread_queue_size".into(),
+            INPUT_QUEUE.into(),
+            "-f".into(),
+            "pulse".into(),
+            "-i".into(),
+            "@DEFAULT_MONITOR@".into(),
+        ]);
+    }
+    let mut env = Vec::new();
+    let pan = mic_pan(resolved, &mut env);
+    let treat = if resolved.voice {
+        edit::export::voice_chain(1)
+    } else {
+        ""
+    };
+    let mut graph = Vec::new();
+    let mut maps: Vec<(String, &str)> = Vec::new();
+    let mic_in = match &pan {
+        Some(pan) => {
+            graph.push(format!("[0:a]{pan}[micin]"));
+            "[micin]".to_string()
+        }
+        None => "[0:a]".to_string(),
+    };
+    match (mic, desk) {
+        (true, false) if !treat.is_empty() => {
+            graph.push(format!("{mic_in}asplit=2[raw][tv];[tv]{treat}[voice]"));
+            maps.push(("[voice]".into(), "Voice"));
+            maps.push(("[raw]".into(), "Mic"));
+        }
+        (true, false) => {
+            if pan.is_some() {
+                maps.push(("[micin]".into(), "Mic"));
+            } else {
+                maps.push(("0:a".into(), "Mic"));
+            }
+        }
+        (false, true) => maps.push(("0:a".into(), "Desktop")),
+        (true, true) => {
+            let voiced = if treat.is_empty() {
+                graph.push(format!("{mic_in}asplit=2[raw][mv]"));
+                "[mv]".to_string()
+            } else {
+                graph.push(format!("{mic_in}asplit=2[raw][tv];[tv]{treat}[mv]"));
+                "[mv]".to_string()
+            };
+            graph.push(format!(
+                "[1:a]asplit=2[d1][desk];{voiced}[d1]amix=inputs=2:normalize=0,alimiter=limit=0.95:level=0[mix]"
+            ));
+            maps.push(("[mix]".into(), "Mix"));
+            maps.push(("[raw]".into(), "Mic"));
+            maps.push(("[desk]".into(), "Desktop"));
+        }
+        (false, false) => return Err("sound only needs --audio mic, desktop or both".into()),
+    }
+    if !graph.is_empty() {
+        argv.extend(["-filter_complex".into(), graph.join(";")]);
+    }
+    for (i, (label, title)) in maps.iter().enumerate() {
+        argv.extend([
+            "-map".into(),
+            label.clone(),
+            format!("-metadata:s:a:{i}"),
+            format!("title={title}"),
+            format!("-disposition:a:{i}"),
+            if i == 0 { "default" } else { "0" }.into(),
+        ]);
+    }
+    argv.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "192k".into(),
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-cluster_time_limit".into(),
+        "1000".into(),
+        partial.display().to_string(),
+    ]);
+    Ok(Plan {
+        argv,
+        env,
+        width: 0,
+        height: 0,
+    })
 }
 
 /// Whether this segment writes the `--camera-preview` picture: only with a
@@ -2556,6 +2879,16 @@ fn output_path(requested: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn unique_pair(base: &Path) -> (PathBuf, PathBuf) {
+    unique_pair_ext(base, "mkv")
+}
+
+/// A sound-only recording is saved as Matroska audio (`.mka`); while it
+/// records it is a `.part.mkv` like every other recording.
+fn unique_audio_pair(base: &Path) -> (PathBuf, PathBuf) {
+    unique_pair_ext(base, "mka")
+}
+
+fn unique_pair_ext(base: &Path, ext: &str) -> (PathBuf, PathBuf) {
     let parent = base.parent().unwrap_or_else(|| Path::new("."));
     let stem = base
         .file_stem()
@@ -2563,9 +2896,9 @@ fn unique_pair(base: &Path) -> (PathBuf, PathBuf) {
         .unwrap_or("NIRUCLIP");
     for index in 0..10000 {
         let name = if index == 0 {
-            format!("{stem}.mkv")
+            format!("{stem}.{ext}")
         } else {
-            format!("{stem}-{}.mkv", index + 1)
+            format!("{stem}-{}.{ext}", index + 1)
         };
         let final_path = parent.join(name);
         let partial = final_path.with_file_name(format!(
@@ -2617,6 +2950,39 @@ fn parse_args(argv: &[String], config: &Config) -> Result<Options, String> {
     if let Some(value) = &config.camera_track {
         options.camera_track = CameraTrack::parse(value)?;
     }
+    if let Some(value) = config.track_input {
+        options.track_input = value;
+    }
+    if let Some(value) = &config.show_keys {
+        options.show_keys = input::KeysShown::parse(value)?;
+    }
+    if let Some(value) = config.show_clicks {
+        options.show_clicks = value;
+    }
+    if let Some(value) = config.zoom_clicks {
+        options.zoom_clicks = value;
+    }
+    if let Some(value) = config.camera_blur {
+        options.camera_blur = value;
+    }
+    if let Some(value) = config.voice {
+        options.voice = value;
+    }
+    if let Some(value) = &config.annotate_key {
+        options.annotate_key = hotkey_setting(value, "annotate_key")?;
+    }
+    if let Some(value) = config.replay_seconds {
+        if !(5..=300).contains(&value) {
+            return Err("replay_seconds must be 5..300".into());
+        }
+        options.replay_seconds = value;
+    }
+    if let Some(value) = &config.replay_audio {
+        options.replay_audio = Audio::parse(value)?.as_str().into();
+    }
+    if let Some(value) = &config.replay_key {
+        options.replay_key = hotkey_setting(value, "replay_key")?;
+    }
     let profile_name = argv
         .windows(2)
         .find(|pair| pair[0] == "--profile")
@@ -2656,6 +3022,66 @@ fn parse_args(argv: &[String], config: &Config) -> Result<Options, String> {
             "--webcam-only" => {
                 options.mode = Mode::WebcamOnly;
                 options.webcam = Webcam::Only;
+            }
+            "--audio-only" => {
+                options.mode = Mode::Audio;
+                options.webcam = Webcam::Off;
+            }
+            "--voice" => {
+                options.voice = match next()?.as_str() {
+                    "on" | "treat" => true,
+                    "off" | "raw" => false,
+                    other => return Err(format!("--voice takes on or off, not {other}")),
+                };
+                index += 1;
+            }
+            "--show-keys" => {
+                // The value is optional: --show-keys alone shows shortcuts.
+                match argv.get(index + 1).filter(|v| !v.starts_with("--")) {
+                    Some(value) => {
+                        options.show_keys = input::KeysShown::parse(value)?;
+                        index += 1;
+                    }
+                    None => options.show_keys = input::KeysShown::Shortcuts,
+                }
+            }
+            "--show-clicks" => options.show_clicks = true,
+            "--no-show-clicks" => options.show_clicks = false,
+            "--zoom-clicks" => options.zoom_clicks = true,
+            "--no-zoom-clicks" => options.zoom_clicks = false,
+            "--camera-blur" => options.camera_blur = true,
+            "--no-camera-blur" => options.camera_blur = false,
+            "--blur-background" => {
+                options.blur_background = Some(PathBuf::from(next()?));
+                index += 1;
+            }
+            "--no-input-track" => options.track_input = false,
+            "--annotate" => match argv.get(index + 1).filter(|v| !v.starts_with("--")) {
+                Some(value) => {
+                    if !matches!(value.as_str(), "on" | "off" | "toggle") {
+                        return Err(format!("--annotate takes on, off or toggle, not {value}"));
+                    }
+                    options.annotate = Some(value.clone());
+                    index += 1;
+                }
+                None => options.annotate = Some("toggle".into()),
+            },
+            "--replay" => {
+                options.replay = Some(next()?);
+                index += 1;
+            }
+            "--replay-seconds" => {
+                let value: u32 = next()?
+                    .parse()
+                    .ok()
+                    .filter(|v| (5..=300).contains(v))
+                    .ok_or("--replay-seconds needs 5..300")?;
+                options.replay_seconds = value;
+                index += 1;
+            }
+            "--replay-audio" => {
+                options.replay_audio = Audio::parse(&next()?)?.as_str().into();
+                index += 1;
             }
             "--audio" => {
                 options.audio = Audio::parse(&next()?)?;
@@ -2788,6 +3214,12 @@ fn parse_args(argv: &[String], config: &Config) -> Result<Options, String> {
     if options.webcam == Webcam::Corner && options.mode == Mode::WebcamOnly {
         options.webcam = Webcam::Only;
     }
+    if options.mode == Mode::Audio {
+        options.webcam = Webcam::Off;
+        if options.audio == Audio::None {
+            options.audio = Audio::Mic;
+        }
+    }
     if options.countdown > 10 {
         return Err("countdown must be 0..10".into());
     }
@@ -2799,17 +3231,44 @@ fn parse_args(argv: &[String], config: &Config) -> Result<Options, String> {
     Ok(options)
 }
 
+/// A key setting: `super+alt+a`, or "none"/"" for no key.
+fn hotkey_setting(value: &str, key: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() || value == "none" || value == "off" {
+        return Ok(None);
+    }
+    input::parse_hotkey(value)
+        .map(|_| Some(value.to_string()))
+        .ok_or_else(|| format!("{key}: not a key such as super+alt+a: {value}"))
+}
+
 fn help() {
     println!(
         "NIRUCLIP {VERSION}\n\
-Usage: niruclip --full|--region|--window|--window-id ID|--webcam-only [options]\n\
+Usage: niruclip --full|--region|--window|--window-id ID|--webcam-only|--audio-only [options]\n\
        niruclip --stop | --pause | --resume | --status [--json] | --recover\n\
        niruclip --list-profiles | --save-profile NAME | --list-mics [--json]\n\
        niruclip --check-camera | --preview\n\
        niruclip --export mp4|gif [--input FILE] [--from S] [--to S] | --share [--input FILE]\n\
+       niruclip --annotate [on|off]     draw on the screen (Super+Alt+A while recording)\n\
+       niruclip --replay start|save|stop|toggle|status   keep the last N seconds\n\
        niruclip edit [FILE...]          the video editor (see niruclip edit --help)\n\n\
 Options:\n\
   --audio none|mic|desktop|both\n\
+  --audio-only                      sound only (a podcast), saved as .mka\n\
+  --voice on|off                    sound only: treat the microphone for speech (on)\n\
+  --show-keys [shortcuts|all|off]   show the keys pressed on the screen (shortcuts:\n\
+                                    only keys with Ctrl, Alt or Super, Enter, arrows)\n\
+  --show-clicks                     show each click as a ring on the screen\n\
+  --zoom-clicks                     after saving, also make a copy that zooms in\n\
+                                    where you click (NAME-zoom.mp4)\n\
+  --camera-blur                     after saving, also make a copy with what is behind\n\
+                                    you on the camera blurred (NAME-blur.mp4, local)\n\
+  --blur-background FILE            make such a copy of any recording or camera video\n\
+  --no-input-track                  do not keep the cursor and clicks beside the\n\
+                                    recording (NAME.input.json, for auto zoom)\n\
+  --replay-seconds 5..300           the replay buffer's length (30)\n\
+  --replay-audio none|mic|desktop|both  the replay buffer's sound (desktop)\n\
   --mic SOURCE|default              microphone: source name or part of its description\n\
   --mic-channels N|N,M|all          inputs of a multichannel microphone: one as mono,\n\
                                     a pair as stereo (1-based, see --list-mics)\n\
@@ -3011,7 +3470,7 @@ fn media_duration(path: &Path) -> Option<f64> {
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            first_stream(),
             "-show_entries",
             "stream=codec_name",
             "-show_entries",
@@ -3080,7 +3539,14 @@ fn run_recording(options: Options) -> Result<(), String> {
     result
 }
 
-fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), String> {
+fn record(mut options: Options, camera: &mut Option<CameraRestore>) -> Result<(), String> {
+    // The blurred copy is made from the camera's own track.
+    if options.camera_blur
+        && options.webcam == Webcam::Corner
+        && options.camera_track == CameraTrack::Burned
+    {
+        options.camera_track = CameraTrack::Separate;
+    }
     if let Some(mut previous) = read_state() {
         if restore_stale_camera(&mut previous) {
             let _ = write_state(&previous);
@@ -3095,13 +3561,18 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
             return Err("a recording is already active".into());
         }
     }
-    let display = if options.mode == Mode::WebcamOnly {
+    AUDIO_ONLY.store(options.mode == Mode::Audio, Ordering::SeqCst);
+    let display = if options.mode == Mode::WebcamOnly || options.mode == Mode::Audio {
         None
     } else {
         Some(current_display()?)
     };
     let requested = output_path(options.output.as_deref())?;
-    let (output, partial) = unique_pair(&requested);
+    let (output, partial) = if options.mode == Mode::Audio {
+        unique_audio_pair(&requested)
+    } else {
+        unique_pair(&requested)
+    };
     if output.exists() || partial.exists() {
         return Err(format!("output already exists: {}", output.display()));
     }
@@ -3153,7 +3624,14 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
         capture.preview = capture.camera_index.and_then(|_| preview_path());
     }
     let _preview_file = RemoveOnDrop(capture.preview.clone());
-    let selection = select_encoder(options.encoder, &ffmpeg);
+    let selection = if options.mode == Mode::Audio {
+        EncoderSelection {
+            encoder: Encoder::Software,
+            fallback: None,
+        }
+    } else {
+        select_encoder(options.encoder, &ffmpeg)
+    };
     let probe = capture.camera_index.and_then(|_| probe_path());
     let plan = build_plan(
         &options,
@@ -3186,7 +3664,7 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
         recoverable: false,
         performance: None,
         reason: None,
-        encoder: Some(selection.encoder.as_str().into()),
+        encoder: (options.mode != Mode::Audio).then(|| selection.encoder.as_str().into()),
         fallback: selection.fallback.clone(),
         camera_restore: None,
         recorder: Some(VERSION.into()),
@@ -3327,6 +3805,24 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
         path: partial.display().to_string(),
         encoder: recorder.encoder.as_str().into(),
     }];
+    // The cursor, clicks and keys of a screen recording (sidecar, keys and
+    // clicks on screen, the annotate key). Window content is in the
+    // window's own coordinates, so it is left out.
+    let input_settings = recorder
+        .capture
+        .geometry
+        .filter(|_| options.mode.records_screen() && options.window_id.is_none())
+        .map(|g| input::Settings {
+            area: (g.x, g.y, g.width, g.height),
+            out: scaled_screen(g.width, g.height, options.preset),
+            keys: options.show_keys,
+            clicks: options.show_clicks,
+            track: options.track_input,
+            annotate_key: options.annotate_key.clone(),
+        });
+    let tracker = input_settings.clone().and_then(input::Tracker::start);
+    // The recorded stretches in wall-clock time, pauses between them.
+    let mut spans: Vec<(f64, f64)> = Vec::new();
     // Before ffmpeg starts, so the chime is never in the recording.
     sound::play(&options, "record-start");
     let spawned = now();
@@ -3371,6 +3867,7 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
     if recorder.capture.preview.is_none() {
         session.camera_preview = None;
     }
+    spans.push((session.capture_started.unwrap_or(spawned), f64::INFINITY));
     if SIGNAL.load(Ordering::SeqCst) == 0 {
         session.state = "recording".into();
         write_state(&session)?;
@@ -3613,6 +4110,7 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
             };
             stop_child(&mut child, grace);
         }
+        close_span(&mut spans);
         if let Some(performance) = read_progress(&recorder.progress) {
             session.performance = Some(performance);
         }
@@ -3630,6 +4128,7 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
             match started {
                 Some(next_child) => {
                     child = next_child;
+                    spans.push((now(), f64::INFINITY));
                     if let Some(monitor) = monitor.as_mut() {
                         monitor.reset();
                         if let Some(found) = recorder.capture.camera.as_ref() {
@@ -3675,6 +4174,7 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
         match recorder.start_segment(&mut session, &next)? {
             SegmentStart::Running(next_child) => {
                 child = next_child;
+                spans.push((now(), f64::INFINITY));
                 if let Some(segment) = segments.last_mut() {
                     // A VAAPI failure on resume falls back to software.
                     segment.encoder = recorder.encoder.as_str().into();
@@ -3707,6 +4207,9 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
     }
     // ffmpeg has stopped: the chime is not recorded.
     sound::play(&options, "record-stop");
+    close_span(&mut spans);
+    let input_log = tracker.map(input::Tracker::finish);
+    close_annotations(session.started);
     session.child_pid = 0;
     session.child_start = 0;
     session.state = "finalizing".into();
@@ -3767,6 +4270,17 @@ fn record(options: Options, camera: &mut Option<CameraRestore>) -> Result<(), St
                 &format!("Saved {}", saved.output.display()),
             );
             println!("NIRUCLIP saved: {}", saved.output.display());
+            if let (Some(log), Some(settings)) = (&input_log, &input_settings) {
+                if settings.track {
+                    input::write_sidecar(&saved.output, log, &spans, settings);
+                }
+            }
+            if options.zoom_clicks {
+                zoom_copy(&options, &saved.output);
+            }
+            if options.camera_blur && options.webcam != Webcam::Off {
+                blur_copy(&options, &saved.output);
+            }
             Ok(())
         }
         Err(error) => {
@@ -5191,7 +5705,9 @@ impl Recorder<'_> {
             session.state = "starting".into();
             session.child_pid = child.id();
             session.child_start = proc_start(child.id()).unwrap_or(0);
-            session.encoder = Some(self.encoder.as_str().into());
+            if self.options.mode != Mode::Audio {
+                session.encoder = Some(self.encoder.as_str().into());
+            }
             if plan.height > 0 {
                 session.width = plan.width;
                 session.height = plan.height;
@@ -5290,6 +5806,215 @@ impl Recorder<'_> {
                 }
             }
         }
+    }
+}
+
+/// End the open recorded stretch now.
+fn close_span(spans: &mut [(f64, f64)]) {
+    if let Some(last) = spans.last_mut() {
+        if last.1.is_infinite() {
+            last.1 = now();
+        }
+    }
+}
+
+/// Drawings made during this recording go when it ends; a drawing started
+/// before it (for a talk) stays.
+fn close_annotations(started: f64) {
+    let pid_file = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("niruclip-annotate.pid");
+    let modified = fs::metadata(&pid_file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64());
+    if modified.is_some_and(|t| t >= started) {
+        annotate::quit();
+    }
+}
+
+/// `--zoom-clicks`: after saving, a copy that glides in where the clicks
+/// are (the editor's auto zoom), made in the background with a
+/// notification; the recording itself is not changed.
+/// After a recording with `--camera-blur`: make the blurred copy in the
+/// background, in its own session, so the recorder can exit.
+fn blur_copy(options: &Options, recording: &Path) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("niruclip"));
+    let mut cmd = Command::new("nice");
+    cmd.arg("-n")
+        .arg("10")
+        .arg(exe)
+        .arg("--blur-background")
+        .arg(recording)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if !notifications_on(options) {
+        cmd.env("NIRUCLIP_NOTIFY", "0");
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    if cmd.spawn().is_ok() {
+        notify(
+            options,
+            "NIRUCLIP",
+            "Making a copy with the camera background blurred…",
+        );
+    }
+}
+
+/// `--blur-background FILE`: a copy (`STEM-blur.mp4`) with what is behind
+/// the person blurred. A recording with the camera on its own track gets
+/// the camera blurred and put back in its corner; any other video is
+/// treated as a camera picture and blurred whole. The person mask comes
+/// from the built-in model (segment.rs), made locally, at low priority.
+fn blur_background(options: &Options, input: &Path) -> Result<PathBuf, String> {
+    if !input.is_file() {
+        return Err(format!("no such file: {}", input.display()));
+    }
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "NIRUCLIP".into());
+    let mut target = input.with_file_name(format!("{stem}-blur.mp4"));
+    let mut n = 2;
+    while target.exists() {
+        target = input.with_file_name(format!("{stem}-blur-{n}.mp4"));
+        n += 1;
+    }
+    let track = camera_track_of(input);
+    let stream = usize::from(track.is_some());
+    let (cw, ch) = video_size(input, stream).ok_or("the file has no video")?;
+    let duration = media_duration(input).unwrap_or(0.0).max(0.1);
+    let mask = target.with_extension("mask.mkv");
+    let started = Instant::now();
+    let said = std::cell::Cell::new(0.0);
+    segment::mask_video(input, stream, 0.0, duration + 1.0, &mask, &|part| {
+        if part - said.get() >= 0.1 {
+            said.set(part);
+            eprintln!("niruclip: finding the person: {:.0}%", part * 100.0);
+        }
+    })
+    .map_err(|e| format!("background blur: {e}"))?;
+    let blur = segment::blur_graph(&format!("0:v:{stream}"), "1:v:0", "cb", cw, ch, 2);
+    let graph = match &track {
+        Some((layout, size)) => format!(
+            "{blur};{}",
+            camera::composite_filters(layout, *size, "0:v:0", "cb", "vout", "bb").join(";")
+        ),
+        None => format!("{blur};[cb]null[vout]"),
+    };
+    let tmp = target.with_extension("part.mp4");
+    let status = Command::new(command_path("ffmpeg", "NIRUCLIP_FFMPEG"))
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input)
+        .arg("-i")
+        .arg(&mask)
+        .args([
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[vout]",
+            "-map",
+            "0:a:0?",
+        ])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"])
+        .args(["-movflags", "+faststart", "-shortest", "-f", "mp4"])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .status();
+    let _ = fs::remove_file(&mask);
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        let _ = fs::remove_file(&tmp);
+        notify(options, "NIRUCLIP", "The background blur did not work");
+        return Err("ffmpeg could not make the blurred copy".into());
+    }
+    fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    eprintln!(
+        "niruclip: blurred in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    notify(
+        options,
+        "NIRUCLIP",
+        &format!("Background blurred: {}", target.display()),
+    );
+    Ok(target)
+}
+
+/// The size of a file's `index`th video stream.
+fn video_size(input: &Path, index: usize) -> Option<(u32, u32)> {
+    let out = Command::new(command_path("ffprobe", "NIRUCLIP_FFPROBE"))
+        .args(["-v", "error", "-select_streams", &format!("v:{index}")])
+        .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().lines().next()?.split(',');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn zoom_copy(options: &Options, recording: &Path) {
+    if !input::sidecar_path(recording).is_file() {
+        eprintln!("niruclip: no clicks were recorded; no zoomed copy");
+        return;
+    }
+    let stem = recording
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "NIRUCLIP".into());
+    let mut target = recording.with_file_name(format!("{stem}-zoom.mp4"));
+    let mut n = 2;
+    while target.exists() {
+        target = recording.with_file_name(format!("{stem}-zoom-{n}.mp4"));
+        n += 1;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("niruclip"));
+    let mut cmd = Command::new("nice");
+    cmd.arg("-n")
+        .arg("10")
+        .arg(exe)
+        .arg("edit")
+        .arg("--export")
+        .arg(recording)
+        .arg("--auto-zoom")
+        .arg("--format")
+        .arg("mp4")
+        .arg("--output")
+        .arg(&target)
+        .arg("--notify")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if !notifications_on(options) {
+        cmd.env("NIRUCLIP_NOTIFY", "0");
+    }
+    // Its own session: it finishes after this process has exited.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            notify(
+                options,
+                "NIRUCLIP",
+                "Making a copy that zooms to the clicks…",
+            );
+        }
+        Err(error) => eprintln!("niruclip: could not start the zoomed copy: {error}"),
     }
 }
 
@@ -5486,7 +6211,7 @@ fn has_video_packets(path: &Path) -> bool {
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            first_stream(),
             "-read_intervals",
             "%+#1",
             "-show_entries",
@@ -5608,6 +6333,7 @@ fn recover() -> Result<(), String> {
     if restore_stale_camera(&mut session) {
         write_state(&session)?;
     }
+    AUDIO_ONLY.store(session.mode == "audio", Ordering::SeqCst);
     if session.state == "finished" {
         println!("NIRUCLIP recording already saved: {}", session.output);
         return Ok(());
@@ -6298,6 +7024,33 @@ fn main() {
         if options.status {
             status(&options);
             return Ok(());
+        }
+        if let Some(what) = &options.annotate {
+            return annotate::command(what);
+        }
+        if let Some(file) = &options.blur_background {
+            return blur_background(&options, file).map(|out| {
+                println!("NIRUCLIP blurred copy: {}", out.display());
+            });
+        }
+        if let Some(what) = options.replay.clone() {
+            let mut options = options;
+            let audio = Audio::parse(&options.replay_audio)?;
+            if audio == Audio::Mic || audio == Audio::Both {
+                options.audio = audio;
+                let ffmpeg = command_path("ffmpeg", "NIRUCLIP_FFMPEG");
+                resolve_microphone(&mut options, &ffmpeg);
+            }
+            let settings = replay::Settings {
+                seconds: options.replay_seconds,
+                audio: options.replay_audio.clone(),
+                mic_source: options.mic_source.clone(),
+                key: options.replay_key.clone(),
+                screen: options.screen.clone(),
+                encoder: options.encoder,
+                notify: notifications_on(&options),
+            };
+            return replay::command(&what, settings);
         }
         if options.check_camera {
             return check_camera(&options);
