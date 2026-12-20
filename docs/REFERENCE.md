@@ -433,6 +433,133 @@ NIRU Share (`nirulauncher --share`) with it. A recording with the camera on
 its own track is exported with the camera put back in its corner, as it was
 recorded.
 
+## Editor
+
+The editor (`niruclip edit`) keeps a project as JSON in a `.niruclip`
+file. Schema 5 adds keyframes, freeze frames, backwards and steadied clips,
+colour looks, green screen and film shapes. Every new field is optional,
+has a default and is left out of the file while it is unused, so a schema 4
+project opens unchanged and saves as small as before.
+
+### Keyframes
+
+A clip's `motion` holds the fixed values (`zoom` 1 to 8, `x` and `y` the
+centre of the picture in percent of the source, `opacity` 0 to 1) and lists
+of keys per property: `zoom_keys`, `x_keys`, `y_keys`, `opacity_keys` and
+`volume_keys` (0 to 2, that is 0 to 200 %). A key is
+`{"at": SOURCE_SECONDS, "v": VALUE, "ease": E}`. Keys are placed in source
+time, so they follow cuts, trims and moves like markers; on a backwards
+clip the curve runs the other way. With keys, the property follows them;
+before the first and after the last key it holds that key's value.
+
+`ease` says how the value moves to the next key, with `u` running 0 to 1
+between them:
+
+| ease | name | curve |
+|---|---|---|
+| 0 | ease in and out (default) | `u*u*(3-2*u)` |
+| 1 | linear | `u` |
+| 2 | ease in | `u*u` |
+| 3 | ease out | `u*(2-u)` |
+| 4 | hold | the value stays until the next key |
+
+The export turns a curve into one nested ffmpeg expression,
+`if(lt(T,t1),v0,if(lt(T,t2),v1+(v2-v1)*EASE(u),...))` with
+`u = (T-t1)/(t2-t1)`; segments that do not change fold to constants. The
+variable is the one each filter has: zoom and position go to `zoompan`
+(`z`, `x`, `y` in `it`, the input time), framing crops use `crop` with `t`,
+volume uses `volume='EXPR':eval=frame` with `t`. Opacity is a black plate
+made from a 2x2 picture scaled up, whose alpha follows the curve, laid over
+the clip: no per-pixel expression over the full frame. All of these exist
+in ffmpeg 4.4 and later.
+
+### Freeze frames and backwards clips
+
+A freeze frame is a clip with `hold` (seconds) above 0: it shows the frame
+at `start` (`trim=end_frame=1` and `tpad=stop_mode=clone`) and has no
+sound. A clip with `reverse` plays from `end` back to `start`: the source
+is read as inputs of at most 2 seconds each, each one turned with
+`reverse` and `areverse`, then joined with `concat`, which keeps the memory
+ffmpeg needs small. Up to 120 seconds of source can play backwards.
+
+The live preview plays both from small copies made in the background in
+`~/.cache/niruclip/live/`.
+
+### Stabilisation
+
+`stabilise` is 0 (off), 1 (light) or 2 (strong). When ffmpeg has vidstab
+(`vidstabdetect`, checked once; `NIRUCLIP_VIDSTAB=0` pretends it has not),
+the export first runs `vidstabdetect` over the clip as a step of its own
+(with its share of the progress bar) into
+`~/.cache/niruclip/stab/KEY-START-END-LEVEL.trf`, written under a
+temporary name and renamed when complete, and then
+`vidstabtransform` with smoothing 15 (light) or 30 (strong), `optzoom=1`
+and bicubic interpolation. A later export of the same part reuses the file.
+Without vidstab, `deshake` (search range 32 or 64, mirrored edges) is used
+in one pass.
+
+### Colour looks
+
+`effects.look` picks a built-in look (warm, cool, teal and orange, film,
+vintage, high contrast, black and white; colorbalance, curves and hue) or 8,
+a 3D LUT from `effects.lut` (`lut3d`, `.cube`). `effects.look_strength`
+(0 to 1) blends the look over the untouched picture. A LUT file that is
+missing is left out of the export and shown as missing in the panel.
+
+### Green screen
+
+A clip's picture in picture has `key` (0 off, 1 green `0x00b140`, 2 blue
+`0x0047bb`, 3 the colour picked from the edges of the picture,
+`key_colour`), `key_similarity` and `key_blend`. `chromakey` makes a mask
+that is multiplied into the shape's alpha (rounded, circle), so the shape,
+border and shadow still apply.
+
+### Film shape and framing
+
+The project's `aspect` is 0 (as the first clip), 1 16:9, 2 9:16, 3 1:1 or
+4 4:5. The export height choice sets the short side: 1080p makes 1920x1080,
+1080x1920, 1080x1080 or 1080x1350. A clip's `frame` is 0 automatic (fill in
+a film of its own shape, as before otherwise), 1 fill (scaled to cover and
+cropped, the crop centred on Position X and Y, keyframes too), 2 fit on a
+blurred, darkened copy of the picture, or 3 fit with black bars.
+
+### Editing copies
+
+A video larger than 2560x1440 gets a 720p H.264 copy (ultrafast, a key
+frame every 15 frames, sound copied in) in
+`~/.cache/niruclip/proxy/KEY-720.mkv`, made in the background with its
+progress in the media list. Only the live preview uses it; P and the export
+read the original.
+
+### Auto zoom and the click file
+
+`niruclip edit --export FILE --auto-zoom [--zoom LEVEL] [--format F]
+[--output OUT] [--notify]` takes a project or a recording. A recording
+becomes a one-clip project (the camera on its own track is put back where
+it was recorded). Every recording in it with a click file gets zoom and
+position keys; LEVEL is 1.1 to 4 (default 1.8). Without a click file it
+says so and exits with status 1 without writing anything. The output is
+named `NAME-zoom.EXT` beside the source unless `--output` says otherwise,
+and never overwrites a file. `--notify` sends a notification ("Saved PATH"
+or the error) at the end, unless `NIRUCLIP_NOTIFY=0`.
+
+The click file is `NAME.input.json` beside `NAME.mkv`:
+
+```json
+{"schema": 1, "video": [1920, 1080], "fps": 30,
+ "cursor": [[0.00, 812, 440], [0.05, 815, 441]],
+ "clicks": [[2.31, 900, 515, 1]]}
+```
+
+`t` is seconds on the recording's own timeline (pauses removed), `x` and
+`y` are pixels of the recorded picture (clamped when outside), the pointer
+is sampled about 20 times a second and the last click field is the button
+(1, 2 or 3). Unknown fields are ignored. Clicks less than 2.5 seconds apart
+form one zoom: it starts gliding in 0.15 s before the first click and takes
+0.7 s, follows the pointer (smoothed, a key every 0.5 s, ease in and out)
+and glides out 1.5 s after the last click. In the editor the same is G
+(1.8 times) or Auto zoom in the panel.
+
 ## Exit codes
 
 - `0`: recording saved, countdown cancelled by an explicit stop, or a
@@ -450,7 +577,8 @@ recorded.
 | `NIRUCLIP_STATE_DIR` | State directory |
 | `NIRUCLIP_CAMERA` | Camera device (default: the first non-infrared capture camera) |
 | `NIRUCLIP_VAAPI_DEVICE` | VAAPI render node |
-| `NIRUCLIP_NOTIFY=0` | Disable notifications (and the record sounds) |
+| `NIRUCLIP_NOTIFY=0` | Disable notifications (and the record sounds, and `edit --export --notify`) |
+| `NIRUCLIP_VIDSTAB=0` | The editor stabilises with deshake even when ffmpeg has vidstab |
 | `NIRUCLIP_SOUND=0` | Do not ask NIRUNOTIFY for the `record-start` / `record-stop` sounds |
 | `NIRUCLIP_FFMPEG`, `NIRUCLIP_FFPROBE`, `NIRUCLIP_FFPLAY`, `NIRUCLIP_SLOP`, `NIRUCLIP_XRANDR`, `NIRUCLIP_V4L2CTL`, `NIRUCLIP_NOTIFY_SEND`, `NIRUCLIP_LAUNCHER` | Alternative helper programs (used by the tests) |
 | `NIRUCLIP_CAMERA_MODES`, `NIRUCLIP_TEST_CAMERA_BUSY`, `NIRUCLIP_TEST_PRIVACY`, `NIRUCLIP_PROBE_DIR`, `NIRUCLIP_DEV_DIR` | Test hooks for camera modes, a busy camera, the privacy control, the live-check directory and the device directory |

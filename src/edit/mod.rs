@@ -9,11 +9,13 @@
 // Drawing calls take a position, a size and colours.
 #![allow(clippy::too_many_arguments)]
 pub(crate) mod analyze;
+pub(crate) mod autozoom;
 pub(crate) mod browser;
 pub(crate) mod export;
 pub(crate) mod fonts;
 pub(crate) mod gfx;
 pub(crate) mod job;
+pub(crate) mod keys;
 pub(crate) mod media;
 pub(crate) mod mpv;
 pub(crate) mod probe;
@@ -259,9 +261,15 @@ niruclip edit [FILE...]      open the editor, with videos or a project
 niruclip edit --export PROJECT [--format F] [--height H] [--output FILE]
                   [--limit MB] [--captions burn|track]
                              render a saved project without a window
+niruclip edit --export VIDEO --auto-zoom [--zoom 1.5|1.8|2.5] [...]
+                             a recording zoomed to its clicks (needs the
+                             recording's .input.json); the source stays
 
 Formats: mp4 (default), mp4-small, webm, mkv, gif, mp3, wav, flac, opus.
 --limit fits the film in a size (two passes, smaller if it must be).
+--notify shows a notification when the export is saved or fails
+(NIRUCLIP_NOTIFY=0 turns it off). An existing --output is never
+overwritten: NAME-2 is written beside it.
 The editor needs mpv for the preview and ffmpeg for everything else;
 captions need nirudictate.";
 
@@ -281,18 +289,79 @@ pub fn run(args: &[String]) -> Result<(), String> {
     ui::run(files)
 }
 
+/// `--export`, with `--notify`: a desktop notification at the end (the
+/// recorder's `--zoom-clicks` runs it in the background).
 fn export_cli(args: &[String], i: usize) -> Result<(), String> {
+    let result = export_run(args, i);
+    let notify = args.iter().any(|a| a == "--notify")
+        && std::env::var("NIRUCLIP_NOTIFY").map_or(true, |v| v != "0");
+    if notify {
+        let body = match &result {
+            Ok(path) => format!("Saved {}", path.display()),
+            Err(e) => e.clone(),
+        };
+        let program = std::env::var_os("NIRUCLIP_NOTIFY_SEND")
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "notify-send".into());
+        let _ = std::process::Command::new(program)
+            .args(["-a", "NIRUCLIP", "NIRUCLIP", &body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    result.map(|_| ())
+}
+
+fn export_run(args: &[String], i: usize) -> Result<PathBuf, String> {
     let project_path = args
         .get(i + 1)
         .map(PathBuf::from)
-        .ok_or("--export needs a project file")?;
+        .ok_or("--export needs a project or a video file")?;
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let project = project::Project::load(&project_path)?;
+    let auto_zoom = args.iter().any(|a| a == "--auto-zoom");
+    let mut project = if probe::is_project(&project_path) {
+        project::Project::load(&project_path)?
+    } else {
+        // A media file: a film of just that file, as recorded.
+        let media = probe::probe(&project_path)?;
+        let mut p = project::Project::default();
+        let m = p.add_media(media);
+        p.append(m, None);
+        p
+    };
+    if auto_zoom {
+        let level = match value("--zoom") {
+            Some(z) => z
+                .parse::<f64>()
+                .ok()
+                .filter(|z| (1.1..=4.0).contains(z))
+                .ok_or(format!("--zoom takes 1.1 to 4, not {z}"))?,
+            None => autozoom::LEVELS[1],
+        };
+        let mut zooms = 0;
+        for m in 0..project.media.len() {
+            let path = project.media[m].path.clone();
+            if let Ok(input) = autozoom::load(&path) {
+                zooms += autozoom::apply(&mut project, m, &input, level);
+            }
+        }
+        if zooms == 0 {
+            return Err(match autozoom::load(&project_path) {
+                Err(e) => e,
+                Ok(_) => "no clicks to zoom to".into(),
+            });
+        }
+        eprintln!(
+            "niruclip edit: {zooms} zoom{}",
+            if zooms == 1 { "" } else { "s" }
+        );
+    }
     let format = match value("--format") {
         Some(f) => export::Format::from_name(&f).ok_or(format!("unknown format {f}"))?,
         None => export::Format::Mp4,
@@ -302,12 +371,29 @@ fn export_cli(args: &[String], i: usize) -> Result<(), String> {
         .transpose()?
         .unwrap_or(0);
     let output = match value("--output") {
-        Some(o) => PathBuf::from(o),
-        None => {
-            let base = project_path
+        // Never over an existing file: name-2, name-3 beside it.
+        Some(o) if Path::new(&o).exists() => {
+            let o = PathBuf::from(o);
+            let dir = o
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stem = o
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "film".into());
+            export::free_name(&dir, &stem, format.extension())
+        }
+        Some(o) => PathBuf::from(o),
+        None => {
+            let mut base = project_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "film".into());
+            if auto_zoom {
+                base.push_str("-zoom");
+            }
             export::free_name(&Settings::load().export_folder(), &base, format.extension())
         }
     };
@@ -333,7 +419,7 @@ fn export_cli(args: &[String], i: usize) -> Result<(), String> {
         if let Some(result) = job.poll() {
             result?;
             println!("{}", output.display());
-            return Ok(());
+            return Ok(output);
         }
         let pct = (job.fraction * 100.0) as i32;
         if pct / 10 != last / 10 {

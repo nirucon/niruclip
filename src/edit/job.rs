@@ -92,7 +92,8 @@ impl Job {
                 *a = a.replace(MEASURED, &fill);
             }
         }
-        self.run = Some(spawn(&args, self.duration)?);
+        let seconds = self.steps[self.step].seconds.unwrap_or(self.duration);
+        self.run = Some(spawn(&args, seconds)?);
         Ok(())
     }
 
@@ -141,6 +142,9 @@ impl Job {
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("ffmpeg ended with {status}"));
             return Some(Err(last));
+        }
+        if let Some((from, to)) = &self.steps[self.step].rename {
+            let _ = std::fs::rename(from, to);
         }
         if self.steps[self.step].measure {
             // A failed measurement still levels, in one pass.

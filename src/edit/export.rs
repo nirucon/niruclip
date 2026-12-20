@@ -8,7 +8,8 @@
 //! An export is one to three steps: the loudness is measured first when
 //! the film is levelled (two-pass `loudnorm` is exact, one pass guesses),
 //! and a size limit encodes twice so the file lands just under it.
-use super::project::{window, Clip, Effects, Media, Project, PIP_BORDERS};
+use super::keys::{self, Prop};
+use super::project::{window, Clip, Effects, Media, Project, LOOK_LUT, PIP_BORDERS};
 use crate::camera::{self, OverlayBox, Shape};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -169,6 +170,8 @@ pub struct Settings {
     pub limit_mb: u32,
     /// See `CAPTIONS`.
     pub captions: u8,
+    /// Steady shaky clips (off for a single still).
+    pub stabilise: bool,
 }
 
 impl Settings {
@@ -183,6 +186,7 @@ impl Settings {
             draft: false,
             limit_mb: 0,
             captions: 0,
+            stabilise: true,
         }
     }
 }
@@ -207,22 +211,22 @@ fn even(n: f64) -> u32 {
 }
 
 /// Output size and rate for a project and a chosen height.
+/// `height` is the short side for a vertical or square film (1080 is
+/// 1080x1920 at 9:16).
 pub fn frame(project: &Project, height: u32, format: Format) -> (u32, u32, f64) {
-    let (mut w, mut h) = if project.width > 0 && project.height > 0 {
-        (project.width, project.height)
-    } else {
-        (1920, 1080)
-    };
+    let (mut w, mut h) = project.frame_size();
+    let short = w.min(h);
     let mut target = height;
     if format == Format::Mp4Small && (target == 0 || target > 1080) {
-        target = h.min(1080);
+        target = short.min(1080);
     }
     if format == Format::Gif && (target == 0 || target > 480) {
-        target = h.min(480);
+        target = short.min(480);
     }
-    if target > 0 && target != h {
-        w = even(w as f64 * target as f64 / h as f64);
-        h = target;
+    if target > 0 && target != short {
+        let f = f64::from(target) / f64::from(short);
+        w = even(f64::from(w) * f);
+        h = even(f64::from(h) * f);
     }
     let fps = if format == Format::Gif {
         12.0
@@ -263,13 +267,18 @@ pub fn quote(path: &Path) -> String {
 }
 
 /// One ffmpeg run of an export.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Step {
     pub args: Vec<String>,
     /// Share of the whole job, for the progress bar.
     pub weight: f64,
     /// Read the loudness measurement from this run's log.
     pub measure: bool,
+    /// Seconds this run reads, when not the film's length (progress).
+    pub seconds: Option<f64>,
+    /// A file this run writes under a temporary name: renamed when it
+    /// succeeds.
+    pub rename: Option<(PathBuf, PathBuf)>,
 }
 
 pub struct Plan {
@@ -396,12 +405,24 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, String> {
     let main = build(&film, &settings, &Purpose::Film, &mut temp, &mut extra)?;
     let duration = main.1;
     let mut steps = Vec::new();
+    // Shaky clips are measured first (vid.stab's first pass).
+    for (args, seconds, part, file) in stab_steps(&film) {
+        temp.push(part.clone());
+        steps.push(Step {
+            args,
+            weight: 0.5 * seconds / duration.max(0.1),
+            seconds: Some(seconds),
+            rename: Some((part, file)),
+            ..Default::default()
+        });
+    }
     if level && !settings.draft {
         let (args, _) = build(&film, &settings, &Purpose::Measure, &mut temp, &mut extra)?;
         steps.push(Step {
             args,
             weight: 0.15,
             measure: true,
+            ..Default::default()
         });
     }
     let mut args = main.0;
@@ -463,17 +484,20 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, String> {
                 args: first,
                 weight: 0.4,
                 measure: false,
+                ..Default::default()
             });
             steps.push(Step {
                 args,
                 weight: 0.45,
                 measure: false,
+                ..Default::default()
             });
         }
         None => steps.push(Step {
             args,
             weight: 0.85,
             measure: false,
+            ..Default::default()
         }),
     }
     let total: f64 = steps.iter().map(|s| s.weight).sum();
@@ -519,6 +543,7 @@ pub fn sound_plan(
             args,
             weight: 1.0,
             measure: false,
+            ..Default::default()
         }],
         duration,
         temp,
@@ -576,7 +601,13 @@ fn build(
         let length = clip.length();
         lengths.push(length);
         let source = clip.end - clip.start;
-        let sound = media.has_audio && !clip.mute && !media.still && !project.mute_sound;
+        let sound = media.has_audio
+            && !clip.mute
+            && !media.still
+            && !clip.is_freeze()
+            && !project.mute_sound;
+        let reversed = clip.reverse && !media.still && !media.is_card() && !clip.is_freeze();
+        let mut rev_inputs: Option<Vec<usize>> = None;
         let needed = want_video || (want_audio && sound);
         let index = input;
         if needed {
@@ -618,23 +649,55 @@ fn build(
         // Picture.
         if want_video {
             if media.has_video {
-                let mut chain = format!("[{index}:v]setpts=PTS-STARTPTS");
-                if (clip.speed - 1.0).abs() > 1e-6 {
+                let mut chain = if reversed {
+                    let inputs = reverse_inputs(&mut args, &mut input, media, clip);
+                    let label = reverse_join(&mut graph, &inputs, &format!("rv{i}"), None);
+                    rev_inputs = Some(inputs);
+                    format!("[{label}]setpts=PTS-STARTPTS")
+                } else {
+                    format!("[{index}:v]setpts=PTS-STARTPTS")
+                };
+                if clip.is_freeze() {
+                    chain.push_str(",trim=end_frame=1,setpts=PTS-STARTPTS");
+                } else if settings.stabilise && !reversed && !media.still && !media.is_card() {
+                    if let Some(f) = stabilise_filter(media, clip) {
+                        let _ = write!(chain, ",{f}");
+                    }
+                }
+                if (clip.speed - 1.0).abs() > 1e-6 && !clip.is_freeze() {
                     let _ = write!(chain, ",setpts=PTS/{:.6}", clip.speed);
                 }
+                let fr = framing(project, clip, w, h);
                 if !media.is_card() {
-                    video_effects(&mut chain, clip, w, h, fps);
+                    video_effects(&mut chain, clip, &fr, i, fps);
                 } else {
                     chain.push_str(",format=yuv420p,settb=AVTB");
                 }
                 hide(&mut chain, &clip.effects, i, w, h, length);
                 zoom(&mut chain, &clip.effects, w, h, fps, length);
+                if !media.is_card() {
+                    motion(&mut chain, clip, &fr, fps);
+                }
                 // Exactly the clip's length, so joins and fades land where the
                 // timeline shows them (a file can end a frame early).
                 let _ = write!(
                     chain,
-                    ",tpad=stop_mode=clone:stop_duration=1,trim=duration={length:.6},setpts=PTS-STARTPTS"
+                    ",tpad=stop_mode=clone:stop_duration={:.3},trim=duration={length:.6},setpts=PTS-STARTPTS",
+                    if clip.is_freeze() { length + 1.0 } else { 1.0 }
                 );
+                if clip.motion.fades() {
+                    let curve = clip.curve(Prop::Opacity);
+                    let op = keys::expr(&curve, "T", clip.motion.opacity);
+                    let _ = write!(
+                        graph,
+                        "color=c=black:s=2x2:r={fps}:d={:.3},format=yuva420p,geq=lum=16:cb=128:cr=128:a='255*(1-clip({op},0,1))',scale={w}:{h}:flags=neighbor,setsar=1[op{i}];",
+                        length + 1.0
+                    );
+                    let _ = write!(
+                        chain,
+                        "[ob{i}];[ob{i}][op{i}]overlay=format=yuv420:eof_action=pass,format=yuv420p"
+                    );
+                }
                 if let Some(src) = pip_source(project, clip).filter(|_| !project.hide_camera) {
                     // The picture-in-picture comes from this clip's own file
                     // (the camera track) or an input of its own.
@@ -709,7 +772,7 @@ fn build(
             // Sound from before or after the clip's own part of the file
             // needs an input of its own; a later start just skips.
             let tail = sb - (sa + head + length);
-            let moved = split_av && (head > 1e-6 || tail > 1e-6);
+            let moved = split_av && (head > 1e-6 || tail > 1e-6) && !reversed;
             let skip = if split_av && !moved {
                 (-head).max(0.0)
             } else {
@@ -738,8 +801,32 @@ fn build(
                 } else {
                     index
                 };
+                let split = media
+                    .split_tracks()
+                    .filter(|_| clip.voice > 0 || (clip.desktop_volume - 1.0).abs() > 1e-6);
+                // Backwards: each track read in chunks, each turned round.
+                if reversed {
+                    let inputs = match rev_inputs.take() {
+                        Some(v) => v,
+                        None => reverse_inputs(&mut args, &mut input, media, clip),
+                    };
+                    let tracks = match split {
+                        Some((mic, desk)) => vec![mic, desk],
+                        None => vec![0],
+                    };
+                    for track in tracks {
+                        reverse_join(&mut graph, &inputs, &format!("ra{i}t{track}"), Some(track));
+                    }
+                }
+                let source = |track: usize| {
+                    if reversed {
+                        format!("ra{i}t{track}")
+                    } else {
+                        format!("{aindex}:a:{track}")
+                    }
+                };
                 let prep = |track: usize| {
-                    let mut c = format!("[{aindex}:a:{track}]asetpts=PTS-STARTPTS");
+                    let mut c = format!("[{}]asetpts=PTS-STARTPTS", source(track));
                     if !tempo.is_empty() {
                         let _ = write!(c, ",{tempo}");
                     }
@@ -750,9 +837,6 @@ fn build(
                     c
                 };
                 let voice = voice_chain(clip.voice);
-                let split = media
-                    .split_tracks()
-                    .filter(|_| clip.voice > 0 || (clip.desktop_volume - 1.0).abs() > 1e-6);
                 let mut chain = match split {
                     Some((mic, desk)) => {
                         let mut m = prep(mic);
@@ -775,7 +859,14 @@ fn build(
                         c
                     }
                 };
-                if (clip.volume - 1.0).abs() > 1e-6 {
+                if !clip.motion.volume_keys.is_empty() {
+                    let curve = clip.curve(Prop::Volume);
+                    let _ = write!(
+                        chain,
+                        ",volume='{}':eval=frame",
+                        keys::expr(&curve, "t", clip.volume)
+                    );
+                } else if (clip.volume - 1.0).abs() > 1e-6 {
                     let _ = write!(chain, ",volume={:.4}", clip.volume);
                 }
                 if silence > 0.0 {
@@ -1066,7 +1157,74 @@ fn build(
     Ok((args, total))
 }
 
-fn video_effects(chain: &mut String, clip: &Clip, w: u32, h: u32, fps: f64) {
+/// How a clip's picture sits in the film's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Framing {
+    /// 1 fill (crop), 2 fit on a blurred copy, 3 fit with bars.
+    pub mode: u8,
+    pub w: u32,
+    pub h: u32,
+    /// The picture scaled: larger than the frame (fill) or inside it.
+    pub sw: u32,
+    pub sh: u32,
+}
+
+/// The picture's size after rotation and crop.
+fn picture_size(m: &Media, e: &Effects) -> (f64, f64) {
+    let (mut pw, mut ph) = (f64::from(m.width.max(2)), f64::from(m.height.max(2)));
+    if e.rotate % 2 == 1 {
+        std::mem::swap(&mut pw, &mut ph);
+    }
+    if e.has_crop() {
+        let [l, t, r, b] = e.crop.map(|c| c.clamp(0.0, 45.0) / 100.0);
+        pw *= (1.0 - l - r).max(0.1);
+        ph *= (1.0 - t - b).max(0.1);
+    }
+    (pw.max(2.0), ph.max(2.0))
+}
+
+pub fn framing(project: &Project, clip: &Clip, w: u32, h: u32) -> Framing {
+    let m = &project.media[clip.media];
+    let (pw, ph) = picture_size(m, &clip.effects);
+    let mode = match clip.frame {
+        0 if project.aspect == 0 => 3,
+        0 => 1,
+        k => k.min(3),
+    };
+    let (fw, fh) = (f64::from(w), f64::from(h));
+    let (sw, sh) = if mode == 1 {
+        let f = (fw / pw).max(fh / ph);
+        (
+            (((pw * f) / 2.0).ceil() as u32 * 2).max(w),
+            (((ph * f) / 2.0).ceil() as u32 * 2).max(h),
+        )
+    } else {
+        let f = (fw / pw).min(fh / ph);
+        (even(pw * f).min(w).max(2), even(ph * f).min(h).max(2))
+    };
+    Framing { mode, w, h, sw, sh }
+}
+
+/// The filters of a colour look (without strength).
+pub fn look_filter(e: &Effects) -> Option<String> {
+    Some(match e.look {
+        1 => "colorbalance=rs=0.06:gs=0.02:bs=-0.08:rm=0.05:bm=-0.05".into(),
+        2 => "colorbalance=rs=-0.06:bs=0.08:rm=-0.04:bm=0.06".into(),
+        3 => "colorbalance=rs=-0.12:gs=-0.02:bs=0.14:rh=0.12:gh=0.02:bh=-0.12,eq=saturation=1.15"
+            .into(),
+        4 => "curves=preset=medium_contrast,colorbalance=rs=0.03:bs=-0.03,eq=saturation=0.9".into(),
+        5 => "curves=preset=vintage".into(),
+        6 => "curves=preset=strong_contrast,eq=saturation=1.1".into(),
+        7 => "hue=s=0,curves=preset=increase_contrast".into(),
+        LOOK_LUT => {
+            let lut = e.lut.as_ref().filter(|p| p.is_file())?;
+            format!("lut3d=file={}", quote(lut))
+        }
+        _ => return None,
+    })
+}
+
+fn video_effects(chain: &mut String, clip: &Clip, fr: &Framing, i: usize, fps: f64) {
     let e = &clip.effects;
     match e.rotate % 4 {
         1 => chain.push_str(",transpose=1"),
@@ -1095,6 +1253,18 @@ fn video_effects(chain: &mut String, clip: &Clip, w: u32, h: u32, fps: f64) {
             e.saturation.clamp(0.0, 3.0)
         );
     }
+    if let Some(look) = look_filter(e) {
+        let s = e.look_strength.clamp(0.0, 1.0);
+        if s >= 0.99 {
+            let _ = write!(chain, ",{look}");
+        } else if s > 0.01 {
+            let _ = write!(
+                chain,
+                ",format=yuv444p,split[lk{i}a][lk{i}b];[lk{i}b]{look},format=yuv444p[lk{i}c];\
+                 [lk{i}a][lk{i}c]blend=all_mode=normal:all_opacity={s:.3}"
+            );
+        }
+    }
     if e.blur > 0 {
         let _ = write!(chain, ",boxblur={}:1", e.blur.min(40));
     }
@@ -1102,20 +1272,264 @@ fn video_effects(chain: &mut String, clip: &Clip, w: u32, h: u32, fps: f64) {
         let _ = write!(chain, ",unsharp=5:5:{:.2}", e.sharpen.min(2.0));
     }
     // Colour and blur touch the picture only, not the bars around it.
+    let (w, h, sw, sh) = (fr.w, fr.h, fr.sw, fr.sh);
+    match fr.mode {
+        1 => {
+            // Filled: the crop window follows the position.
+            let px = position_px(clip, Prop::X, sw, w, "t");
+            let py = position_px(clip, Prop::Y, sh, h, "t");
+            let _ = write!(
+                chain,
+                ",scale={sw}:{sh}:flags=bicubic,crop={w}:{h}:x='{px}':y='{py}',setsar=1,fps={fps}"
+            );
+        }
+        2 => {
+            // Fitted on a blurred, darker copy of itself.
+            let (bw, bh) = (even(f64::from(w) / 8.0), even(f64::from(h) / 8.0));
+            let _ = write!(
+                chain,
+                ",split[fb{i}a][fb{i}b];[fb{i}b]scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=bilinear,\
+                 crop={bw}:{bh},boxblur=8:2,eq=brightness=-0.08,scale={w}:{h}:flags=bilinear,setsar=1[fb{i}c];\
+                 [fb{i}a]scale={sw}:{sh}:flags=bicubic,setsar=1[fb{i}d];\
+                 [fb{i}c][fb{i}d]overlay=x=(W-w)/2:y=(H-h)/2,setsar=1,fps={fps}"
+            );
+        }
+        _ => {
+            let _ = write!(
+                chain,
+                ",scale=w={w}:h={h}:force_original_aspect_ratio=decrease:flags=bicubic,\
+                 pad=w={w}:h={h}:x=(ow-iw)/2:y=(oh-ih)/2:color=black,setsar=1,fps={fps}"
+            );
+        }
+    }
+    chain.push_str(",format=yuv420p,settb=AVTB");
+}
+
+/// The left (or top) edge of the crop window of a filled picture, as an
+/// expression of `var`: the position's centre, kept inside the picture.
+fn position_px(clip: &Clip, p: Prop, scaled: u32, frame: u32, var: &str) -> String {
+    let room = scaled.saturating_sub(frame);
+    if room == 0 {
+        return "0".into();
+    }
+    let c = keys::expr(&clip.curve(p), var, clip.fixed(p));
+    format!(
+        "clip(({c})/100*{scaled}-{},0,{room})",
+        f64::from(frame) / 2.0
+    )
+}
+
+/// Zoom with keyframes or a fixed zoom, centred on the position.
+fn motion(chain: &mut String, clip: &Clip, fr: &Framing, fps: f64) {
+    let m = &clip.motion;
+    if m.zoom_keys.is_empty() && m.zoom <= 1.0 + 1e-6 {
+        return;
+    }
+    let (w, h) = (fr.w, fr.h);
+    let z = keys::expr(&clip.curve(Prop::Zoom), "it", m.zoom);
+    // The position's centre in frame pixels.
+    let centre = |p: Prop, scaled: u32, frame: u32| {
+        let c = keys::expr(&clip.curve(p), "it", clip.fixed(p));
+        if fr.mode == 1 {
+            format!(
+                "(({c})/100*{scaled}-{})",
+                position_px(clip, p, scaled, frame, "it")
+            )
+        } else {
+            let off = f64::from(frame.saturating_sub(scaled)) / 2.0;
+            format!("({off}+({c})/100*{scaled})")
+        }
+    };
+    let cx = centre(Prop::X, fr.sw, w);
+    let cy = centre(Prop::Y, fr.sh, h);
     let _ = write!(
         chain,
-        ",scale=w={w}:h={h}:force_original_aspect_ratio=decrease:flags=bicubic,\
-         pad=w={w}:h={h}:x=(ow-iw)/2:y=(oh-ih)/2:color=black,setsar=1,fps={fps}"
+        ",zoompan=z='clip({z},1,8)':x='clip({cx}-iw/zoom/2,0,iw-iw/zoom)':y='clip({cy}-ih/zoom/2,0,ih-ih/zoom)':d=1:s={w}x{h}:fps={fps},setpts=N/({fps}*TB),setsar=1,format=yuv420p,settb=AVTB"
     );
-    chain.push_str(",format=yuv420p,settb=AVTB");
 }
 
 /// The picture chain of a clip up to its frame (rotate, crop, colour,
 /// scale), for a still of what the clip looks like.
-pub fn frame_chain(clip: &Clip, w: u32, h: u32) -> String {
+pub fn frame_chain(project: &Project, clip: &Clip, w: u32, h: u32) -> String {
     let mut c = String::from("null");
-    video_effects(&mut c, clip, w, h, 30.0);
+    let fr = framing(project, clip, w, h);
+    video_effects(&mut c, clip, &fr, 0, 30.0);
     c
+}
+
+/// Whether ffmpeg has the vid.stab filters (else `deshake` steadies).
+pub fn has_vidstab() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        if let Ok(v) = std::env::var("NIRUCLIP_VIDSTAB") {
+            return v == "1";
+        }
+        std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("vidstabtransform"))
+            .unwrap_or(false)
+    })
+}
+
+/// Shakiness and smoothing by `Clip::stabilise`.
+fn stab_strength(level: u8) -> (u32, u32) {
+    if level >= 2 {
+        (8, 30)
+    } else {
+        (5, 15)
+    }
+}
+
+/// The motion file of a stabilised clip: one per source, range and level.
+pub fn stab_file(media: &Media, clip: &Clip) -> PathBuf {
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| super::home().join(".cache"))
+        .join("niruclip/stab");
+    dir.join(format!(
+        "{}-{:.0}-{:.0}-{}.trf",
+        super::media::key(&media.path),
+        clip.start * 1000.0,
+        clip.end * 1000.0,
+        clip.stabilise
+    ))
+}
+
+/// The steadying filter of a clip, None when it is off.
+fn stabilise_filter(media: &Media, clip: &Clip) -> Option<String> {
+    if clip.stabilise == 0 {
+        return None;
+    }
+    let (shake, smooth) = stab_strength(clip.stabilise);
+    if has_vidstab() {
+        Some(format!(
+            "vidstabtransform=input={}:smoothing={smooth}:optzoom=1:zoomspeed=0.25:interpol=bicubic",
+            quote(&stab_file(media, clip))
+        ))
+    } else {
+        let r = if shake >= 8 { 64 } else { 32 };
+        Some(format!("deshake=rx={r}:ry={r}:edge=mirror"))
+    }
+}
+
+/// The detect passes a film needs before it is rendered: (args, source
+/// seconds, the file as written, its final name).
+fn stab_steps(project: &Project) -> Vec<(Vec<String>, f64, PathBuf, PathBuf)> {
+    if !has_vidstab() {
+        return Vec::new();
+    }
+    let mut out: Vec<(Vec<String>, f64, PathBuf, PathBuf)> = Vec::new();
+    for clip in &project.clips {
+        let media = &project.media[clip.media];
+        if clip.stabilise == 0
+            || clip.reverse
+            || clip.is_freeze()
+            || media.still
+            || media.is_card()
+            || !media.has_video
+        {
+            continue;
+        }
+        let file = stab_file(media, clip);
+        if file.is_file() || out.iter().any(|o| o.3 == file) {
+            continue;
+        }
+        if let Some(d) = file.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let part = file.with_extension("trf.part");
+        let (shake, _) = stab_strength(clip.stabilise);
+        let source = clip.end - clip.start;
+        let args = vec![
+            "-hide_banner".into(),
+            "-nostdin".into(),
+            "-y".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-nostats".into(),
+            "-ss".into(),
+            format!("{:.6}", clip.start),
+            "-t".into(),
+            format!("{source:.6}"),
+            "-i".into(),
+            media.path.display().to_string(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-vf".into(),
+            format!(
+                "vidstabdetect=shakiness={shake}:accuracy=15:result={}",
+                quote(&part)
+            ),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ];
+        out.push((args, source, part, file));
+    }
+    out
+}
+
+/// Seconds of source each backwards chunk reads.
+pub const REVERSE_CHUNK: f64 = 2.0;
+
+/// The inputs of a clip played backwards: its source in chunks, the last
+/// chunk first. Each chunk is read on its own (a short -ss/-t input), so
+/// turning it round holds only a chunk in memory.
+fn reverse_inputs(
+    args: &mut Vec<String>,
+    input: &mut usize,
+    media: &Media,
+    clip: &Clip,
+) -> Vec<usize> {
+    let mut chunks = Vec::new();
+    let mut a = clip.start;
+    while a < clip.end - 1e-3 {
+        let b = (a + REVERSE_CHUNK).min(clip.end);
+        chunks.push((a, b));
+        a = b;
+    }
+    let mut out = Vec::new();
+    for (a, b) in chunks.into_iter().rev() {
+        args.extend([
+            "-ss".into(),
+            format!("{a:.6}"),
+            "-t".into(),
+            format!("{:.6}", b - a),
+            "-i".into(),
+            media.path.display().to_string(),
+        ]);
+        out.push(*input);
+        *input += 1;
+    }
+    out
+}
+
+/// Turn each chunk round and join them: video (`track` None) or a sound
+/// track. Returns the label of the whole.
+fn reverse_join(graph: &mut String, inputs: &[usize], label: &str, track: Option<usize>) -> String {
+    let mut join = String::new();
+    for (k, idx) in inputs.iter().enumerate() {
+        match track {
+            None => {
+                let _ = write!(graph, "[{idx}:v]reverse,setpts=PTS-STARTPTS[{label}c{k}];");
+            }
+            Some(t) => {
+                let _ = write!(
+                    graph,
+                    "[{idx}:a:{t}]areverse,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[{label}c{k}];"
+                );
+            }
+        }
+        let _ = write!(join, "[{label}c{k}]");
+    }
+    let n = inputs.len();
+    let (v, a) = if track.is_none() { (1, 0) } else { (0, 1) };
+    let _ = write!(graph, "{join}concat=n={n}:v={v}:a={a}[{label}];");
+    label.to_string()
 }
 
 /// A share of the frame in even pixels: (x, y, w, h).
@@ -1351,14 +1765,36 @@ pub fn pip_graph_in(
         ",scale={bw}:{bh}:force_original_aspect_ratio=increase:flags=bicubic,crop={bw}:{bh},setsar=1,fps={fps},\
          tpad=stop_mode=clone:stop_duration={length:.3},trim=duration={length:.6},setpts=PTS-STARTPTS[pq{i}r];"
     );
+    // A chroma key: the keyed-out colour's alpha, multiplied into the
+    // shaped picture's (the shape replaces the alpha, so it comes after).
+    let key = pip.key_rgb();
+    let (shape_in, shape_out) = match key {
+        Some(_) => (format!("pq{i}r0"), format!("pq{i}s0")),
+        None => (format!("pq{i}r"), format!("pq{i}s")),
+    };
+    if let Some(rgb) = key {
+        let _ = write!(
+            g,
+            "[pq{i}r]split[pq{i}r0][pq{i}r1];[pq{i}r1]format=yuva420p,chromakey=0x{rgb:06x}:{:.3}:{:.3},alphaextract[pq{i}km];",
+            pip.key_similarity.clamp(0.01, 0.5),
+            pip.key_blend.clamp(0.0, 0.5)
+        );
+    }
     let shaped = camera::shape_filters_tagged(
-        &format!("pq{i}r"),
-        &format!("pq{i}s"),
+        &shape_in,
+        &shape_out,
         &b,
         border.unwrap_or((0, 0, 0)),
         &format!("pq{i}"),
     );
     g.push_str(&shaped.join(";"));
+    if key.is_some() {
+        let _ = write!(
+            g,
+            ";[pq{i}s0]format=yuva420p,split[pq{i}x][pq{i}y];[pq{i}y]alphaextract[pq{i}sa];\
+             [pq{i}sa][pq{i}km]blend=all_mode=multiply[pq{i}ma];[pq{i}x][pq{i}ma]alphamerge[pq{i}s]"
+        );
+    }
     let (a, z) = window(pip.start, pip.length, length);
     let d = 0.45f64.min((z - a) / 2.0).max(0.01);
     let mut top = format!("pq{i}s");
@@ -1675,9 +2111,15 @@ pub fn still(
     let mut clip = film.clips.get(i).cloned().ok_or("no such clip")?;
     let (w, h, fps) = frame(project, height, Format::Mp4);
     let local = local.clamp(0.0, (clip.length() - 1.0 / fps).max(0.0));
-    clip.end = clip
-        .end
-        .min(clip.source_at(local) + (3.0 / fps) * clip.speed + 0.05);
+    if clip.reverse {
+        clip.start = clip
+            .start
+            .max(clip.source_at(local) - (3.0 / fps) * clip.speed - 0.05);
+    } else if !clip.is_freeze() {
+        clip.end = clip
+            .end
+            .min(clip.source_at(local) + (3.0 / fps) * clip.speed + 0.05);
+    }
     clip.transition = None;
     clip.fade_out = 0.0;
     film.clips = vec![clip];
@@ -1688,6 +2130,7 @@ pub fn still(
     s.height = height;
     s.captions = 0;
     s.range = None;
+    s.stabilise = false;
     let mut extra = Vec::new();
     let (args, _) = build(&film, &s, &Purpose::Still { at: local }, temp, &mut extra)?;
     Ok((args, w, h))
@@ -2294,6 +2737,145 @@ mod tests {
             "[j1a]asplit=2[film][key];[m0][key]sidechaincompress=threshold=0.015:ratio=10"
         ));
         assert!(g.contains("[film][ducked]amix=inputs=2:duration=first"));
+    }
+
+    #[test]
+    fn keyframes_become_eased_expressions() {
+        use super::super::keys::Key;
+        let mut p = project();
+        let m = &mut p.clips[0].motion;
+        m.zoom_keys = vec![
+            Key {
+                at: 1.0,
+                v: 1.0,
+                ease: 1,
+            },
+            Key {
+                at: 4.0,
+                v: 2.0,
+                ease: 0,
+            },
+        ];
+        m.x_keys = vec![
+            Key {
+                at: 1.0,
+                v: 50.0,
+                ease: 0,
+            },
+            Key {
+                at: 4.0,
+                v: 80.0,
+                ease: 0,
+            },
+        ];
+        m.opacity_keys = vec![
+            Key {
+                at: 2.0,
+                v: 1.0,
+                ease: 0,
+            },
+            Key {
+                at: 3.0,
+                v: 0.0,
+                ease: 0,
+            },
+        ];
+        m.volume_keys = vec![
+            Key {
+                at: 0.0,
+                v: 1.0,
+                ease: 4,
+            },
+            Key {
+                at: 5.0,
+                v: 0.0,
+                ease: 0,
+            },
+        ];
+        let plan = plan(&p, &settings(Format::Mp4)).unwrap();
+        let g = graph(plan.main()).to_string();
+        assert!(g.contains("zoompan=z='"), "{g}");
+        assert!(g.contains("if(lt(it,"), "{g}");
+        assert!(g.contains("volume='"), "{g}");
+        assert!(g.contains(":eval=frame"), "{g}");
+        assert!(g.contains("[op0]"), "{g}");
+        assert!(
+            !g.contains("geq=") || g.contains("2x2") || g.contains("s=2x2"),
+            "{g}"
+        );
+    }
+
+    #[test]
+    fn stabilise_reverse_and_freeze_reach_the_graph() {
+        let mut p = project();
+        p.clips[0].stabilise = 2;
+        p.clips[0].end = 5.0;
+        p.clips[1].reverse = true;
+        p.clips[1].end = 5.0;
+        let frozen = Clip::freeze(0, 3.0, 2.0);
+        p.clips.push(frozen);
+        let plan = plan(&p, &settings(Format::Mp4)).unwrap();
+        let g = graph(plan.main()).to_string();
+        if has_vidstab() {
+            assert!(g.contains("vidstabtransform=input="), "{g}");
+            assert!(plan
+                .steps
+                .iter()
+                .any(|s| s.args.join(" ").contains("vidstabdetect")));
+        } else {
+            assert!(g.contains("deshake"), "{g}");
+        }
+        assert!(g.contains("reverse") && g.contains("areverse"), "{g}");
+        // Five seconds backwards: three chunks of at most two seconds.
+        assert!(g.contains("concat=n=3"), "{g}");
+        assert!(g.contains("trim=end_frame=1"), "{g}");
+        assert!(g.contains("tpad=stop_mode=clone"), "{g}");
+        assert_eq!(p.duration(), 12.0);
+    }
+
+    #[test]
+    fn looks_luts_chroma_and_shapes() {
+        let mut p = project();
+        p.clips[0].effects.look = 1;
+        p.clips[0].effects.look_strength = 0.5;
+        p.clips[1].effects.look = LOOK_LUT;
+        p.clips[1].effects.lut = Some(PathBuf::from("/nowhere/look.cube"));
+        let plan = plan(&p, &settings(Format::Mp4)).unwrap();
+        let g = graph(plan.main()).to_string();
+        assert!(g.contains("colorbalance") || g.contains("curves"), "{g}");
+        assert!(g.contains("blend=all_mode=normal:all_opacity=0.500"), "{g}");
+        assert!(!g.contains("lut3d"), "a missing LUT is left out: {g}");
+        let cube = std::env::temp_dir().join(format!("niruclip-{}.cube", std::process::id()));
+        std::fs::write(&cube, "LUT_3D_SIZE 2\n").unwrap();
+        p.clips[1].effects.lut = Some(cube.clone());
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("lut3d=file="), "{g}");
+        let _ = std::fs::remove_file(&cube);
+        // A green screen behind the camera.
+        p.clips[0].pip.mode = 2;
+        p.clips[0].pip.media = Some(1);
+        p.clips[0].pip.key = 1;
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("chromakey=0x00b140:0.150:0.080"), "{g}");
+        assert!(g.contains("alphamerge"), "{g}");
+        // A vertical film fills 1080x1920, a square one 1080x1080.
+        p.aspect = 2;
+        assert_eq!(frame(&p, 0, Format::Mp4).0, 1080);
+        assert_eq!(frame(&p, 0, Format::Mp4).1, 1920);
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("crop=1080:1920:"), "{g}");
+        p.clips[0].frame = 2;
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("boxblur=8:2"), "{g}");
+        p.aspect = 3;
+        assert_eq!(
+            (frame(&p, 720, Format::Mp4).0, frame(&p, 720, Format::Mp4).1),
+            (720, 720)
+        );
+    }
+
+    fn plan_of(p: &Project) -> Plan {
+        plan(p, &settings(Format::Mp4)).unwrap()
     }
 
     #[test]

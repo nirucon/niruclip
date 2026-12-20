@@ -5,7 +5,7 @@
 //! binary needs no video libraries, and a crash in a decoder cannot take
 //! the editor with it.
 use super::export::{pip_box, pip_source, PipSource};
-use super::media::{ProxyKind, FILLER_SECONDS};
+use super::media::{wants_small, ProxyKind, FILLER_SECONDS};
 use super::project::{window, Media, Project};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -291,6 +291,51 @@ pub fn timeline(project: &Project, live: &mut dyn Live) -> Option<Timeline> {
         let media = &project.media[clip.media];
         let source = clip.end - clip.start;
         let silent = i == 0 && silent_first;
+        let freeze = clip.is_freeze();
+        if freeze || (clip.reverse && !media.still && !media.is_card()) {
+            // A held frame or a backwards clip plays from a side file made
+            // in the background; meanwhile the plain piece stands in.
+            let (kind, length) = if freeze {
+                (
+                    ProxyKind::Freeze {
+                        at: clip.start,
+                        length: clip.hold,
+                    },
+                    clip.hold,
+                )
+            } else {
+                (
+                    ProxyKind::Reverse {
+                        start: clip.start,
+                        end: clip.end,
+                        audio: media.has_audio,
+                    },
+                    source,
+                )
+            };
+            match live.proxy(&media.path, &kind) {
+                Some(f) => {
+                    if i == 0 {
+                        sound = freeze || media.has_audio;
+                    }
+                    entry(&mut film, &f.display().to_string(), Some(0.0), length)
+                }
+                None => entry(
+                    &mut film,
+                    &media.path.display().to_string(),
+                    Some(clip.start),
+                    length.min((media.duration - clip.start).max(0.04)),
+                ),
+            }
+            map.push((
+                starts[i],
+                edl,
+                clip.length(),
+                if freeze { 1.0 } else { clip.speed },
+            ));
+            edl += length;
+            continue;
+        }
         if media.is_card() {
             let (w, h) = card_size(project);
             let colour = clip.effects.card_colour;
@@ -336,6 +381,18 @@ pub fn timeline(project: &Project, live: &mut dyn Live) -> Option<Timeline> {
             if proxy.is_some() {
                 sound = true;
             }
+            // A large film plays from its small editing copy once it is made.
+            let small = if wants_small(media) {
+                live.proxy(
+                    &media.path,
+                    &ProxyKind::Small {
+                        duration: media.duration,
+                    },
+                )
+            } else {
+                None
+            };
+            let path = small.unwrap_or_else(|| media.path.clone());
             match (proxy, media.still) {
                 (Some(f), true) => entry(&mut film, &f.display().to_string(), Some(0.0), source),
                 (Some(f), false) => entry(
@@ -347,7 +404,7 @@ pub fn timeline(project: &Project, live: &mut dyn Live) -> Option<Timeline> {
                 (None, true) => entry(&mut film, &media.path.display().to_string(), None, source),
                 (None, false) => entry(
                     &mut film,
-                    &media.path.display().to_string(),
+                    &path.display().to_string(),
                     Some(clip.start),
                     source,
                 ),
@@ -423,10 +480,16 @@ fn pip_stream(
     // (from, to, x, y, w, h) in EDL seconds and the piece's pixels.
     let mut shows: Vec<Show> = Vec::new();
     for (i, clip) in project.clips.iter().enumerate() {
-        let source = clip.end - clip.start;
+        let source = if clip.is_freeze() {
+            clip.hold
+        } else {
+            clip.end - clip.start
+        };
         let edl0 = map[i].1;
         let media = &project.media[clip.media];
-        let piece = match &sources[i] {
+        let none = None;
+        let src = if clip.is_freeze() { &none } else { &sources[i] };
+        let piece = match src {
             Some(PipSource::Camera { stream, layout }) => live
                 .proxy(
                     &media.path,
@@ -580,6 +643,9 @@ mod tests {
                 ProxyKind::Video { stream, .. } => format!("v{stream}"),
                 ProxyKind::Silent { .. } => "s".into(),
                 ProxyKind::Card { .. } => "card".into(),
+                ProxyKind::Freeze { .. } => "f".into(),
+                ProxyKind::Reverse { .. } => "r".into(),
+                ProxyKind::Small { .. } => "small".into(),
             };
             Some(PathBuf::from(format!(
                 "/c/{}-{tag}.mkv",

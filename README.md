@@ -173,6 +173,7 @@ niruclip edit recording.mkv b.mp4  # these videos on the timeline
 niruclip edit film.niruclip        # a saved project
 niruclip edit --export film.niruclip --format mp4 --height 1080   # render without a window
 niruclip edit --export film.niruclip --limit 10 --captions burn   # fit 10 MB, captions in the picture
+niruclip edit --export rec.mkv --auto-zoom --format mp4            # a recording zoomed to its clicks
 ```
 
 The window has the media you imported on the left, the preview in the
@@ -199,6 +200,10 @@ marker, play, the next cut or marker and the end, the time with frames
 | M, T | Mute the chosen clips, write a title over the clip (`|` starts a new line) |
 | B | Set or remove a marker (a chapter in the export) |
 | E | Place the title and the camera on the picture (drag, wheel to size) |
+| A, Shift+A | A keyframe at the playhead (zoom, position, opacity, volume); remove the keyframe there |
+| `,` `.` | Previous or next keyframe |
+| H | Freeze frame: hold the frame at the playhead for 2 s |
+| G, Shift+G | Zoom to the clicks of a recording (1.8 times); auto zoom off |
 | Ctrl+T | A title card: text on a colour |
 | P | Preview with titles, effects and transitions |
 | R, N | Loop the film (or the marked part), snapping on or off |
@@ -207,7 +212,7 @@ marker, play, the next cut or marker and the end, the time with frames
 | Ctrl+O, Ctrl+I, Ctrl+M | Open, import, add music |
 | Ctrl+S, Ctrl+E, Ctrl+Z | Save, export, undo (Ctrl+Y redo) |
 | Ctrl+R | Record from the editor |
-| Ctrl+F | The whole film: loudness, music under speech, logo, caption size |
+| Ctrl+F | The whole film: shape (16:9, 9:16, 1:1, 4:5), loudness, music under speech, logo, caption size |
 | Ctrl+K | Cut pauses |
 | Ctrl+L | Captions from the speech |
 
@@ -241,9 +246,63 @@ chapter is at least 10 seconds.
 **What a clip can do**: speed (0.25 to 4 times, the sound follows),
 volume and mute, fade in and out, a transition from the clip before (cross
 fade, dissolve, through black or white, wipes, slides, circle, pixelize),
-brightness, contrast, colour (0 is black and white), blur, sharpen,
-rotate, mirror and crop. The panel shows only what applies: the rest of a
+brightness, contrast, colour (0 is black and white), a colour look, blur,
+sharpen, steady, rotate, mirror and crop, playing backwards, and keyframed
+zoom, position, opacity and volume. The panel shows only what applies: the rest of a
 group appears once its first setting is in use.
+
+**Keyframes.** Zoom (1 to 8 times), Position X and Y (the centre of the
+picture, in percent of the source), Opacity (over black) and Volume (0 to
+200 %) can change over a clip. Put the playhead where a change starts and
+press A: a keyframe of the setting the panel points at (or of every
+animated setting, or of zoom and position) is set there. Move on and change
+the value in the panel: while a setting has keyframes, a change at the
+playhead sets or moves one (◆ in the panel: on a keyframe, ◇: between
+them). Shift+A removes the keyframes at the playhead, `,` and `.` go to
+the previous or next one, and Easing chooses how the value moves to the
+next keyframe: ease in and out (the default), linear, ease in, ease out or
+hold. Keyframes are diamonds along the clip on the timeline and follow
+their clip when it is cut, trimmed or moved, as markers do. The live
+preview shows the picture without them; P and E show them as exported.
+
+**Auto zoom.** A recording made with NIRUCLIP can have its clicks beside
+it (`NAME.input.json`). G (or Auto zoom in the panel: 1.5, 1.8 or 2.5
+times) turns them into zoom and position keyframes on every clip of that
+recording: clicks less than 2.5 seconds apart are one zoom, it glides in
+just before the first click, follows the pointer smoothly while you work
+and glides out 1.5 seconds after the last. They are ordinary keyframes and
+can be changed. Shift+G removes them. Without a window:
+`niruclip edit --export REC.mkv --auto-zoom [--zoom 2.5] [--format mp4]
+[--output FILE] [--notify]` writes the zoomed film (the camera as it was
+recorded) and leaves the recording as it is.
+
+**Freeze, backwards and steady.** H holds the frame at the playhead as a
+clip of its own, 2 seconds and silent (Holds in the panel, or drag its
+edges). Direction plays a clip backwards with its sound, up to 120 seconds
+of source (split a longer one first). Steady (light or strong) smooths a
+shaky clip: with ffmpeg's vidstab it analyses the clip first, as a step of
+the export with its own progress, and keeps the analysis in
+`~/.cache/niruclip/stab/` for the next export; without vidstab it uses
+deshake. Freeze frames and backwards clips play live from a small copy made
+in the background.
+
+**Colour looks.** Look gives a clip warm, cool, teal and orange, film,
+vintage, high contrast or black and white, with a strength, or a colour
+look from a `.cube` LUT file. A LUT that has gone missing is reported in
+the panel and left out of the export, which still runs.
+
+**Shapes for phones and feeds.** In Ctrl+F (and A in the export dialog)
+the film can be 16:9, 9:16 vertical, 1:1 square or 4:5 portrait instead of
+the shape of its first clip; the export sizes follow (1080x1920 for 9:16
+at 1080p, the size choice sets the short side). Each clip fills the frame
+by default, cropped where Position X and Y (keyframes too) place it;
+Framing can instead fit the whole picture on a blurred copy of itself, or
+with bars. The preview and E show the frame.
+
+**Editing copies.** A film larger than 2560x1440 (such as 4K) gets a 720p
+copy made in the background (with progress in the media list) in
+`~/.cache/niruclip/proxy/`, so the preview plays smoothly; the export and
+P always use the original.
 
 **Picture in picture.** A recording made with `--camera-track separate`
 (the default when you record from the editor) keeps the camera on a video
@@ -251,7 +310,9 @@ track of its own: every clip shows it where it was recorded, and per clip
 you can move it, size it, give it another shape (rounded, circle,
 rectangle), border and a soft shadow, let it fade or slide in, show it only
 for part of the clip, or turn it off. Any picture or film of the project
-can be shown the same way. E opens the placing view: one picture of the
+can be shown the same way. Green screen keys out green, blue or the colour
+at the edges of the picture (Picked), with a range and a soft edge, so
+only the person shows. E opens the placing view: one picture of the
 clip as it will be exported, where you drag the camera and the title into
 place and change their look with single keys.
 
