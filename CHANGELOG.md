@@ -3,6 +3,75 @@
 All notable changes to NIRUCLIP. Earlier releases are described in their
 GitHub release notes and commit messages.
 
+## 0.16.0 (2026-12-20)
+
+No other program needed for the everyday video jobs: quick tools, better
+screen recordings and a stronger editor.
+
+### Added: video tools
+- `niruclip tool trim|compress|convert|audio|rotate|gif|merge|speed FILE ...`
+  and a small window, `niruclip tools` (menu entry **NIRUCLIP Video Tools**,
+  and *Open with* in NIRUFM and other file managers). Trim is lossless from
+  the keyframe by default, or to the frame with `--exact` (only the edges are
+  re-encoded); compress to a size (two passes) or a quality; convert copies
+  streams that fit; rotate sets the turn without re-encoding or bakes it
+  (`--by auto` for phone videos); GIF with a palette; merge is lossless when
+  the files match; speed 0.25 to 4 times with the sound kept in pitch.
+- Jobs run in the background with progress in the window and a
+  notification at the end; a source is never overwritten.
+
+### Added: recording
+- Sound only: `--audio-only` with the microphone, the desktop or both,
+  saved as `.mka`, the microphone treated for speech (`--voice off` keeps it
+  raw) and the raw tracks kept. Built-in profile `podcast`.
+- Keys and clicks on the screen: `--show-keys shortcuts|all` and
+  `--show-clicks`, drawn in click-through windows in the NIRUX theme.
+  Built-in profile `tutorial`.
+- `NAME.input.json` beside every screen recording: the cursor, the clicks
+  and the shortcuts on the recording's timeline (`--no-input-track` turns it
+  off).
+- `--zoom-clicks`: after saving, `NAME-zoom.mp4` glides in where you click.
+- Draw on the screen: Super+Alt+A while recording or `niruclip --annotate`,
+  with pen, arrow, rectangle and ellipse, six colours, undo; Esc keeps the
+  drawing and gives the mouse back.
+- A replay buffer, off by default: `niruclip --replay start|save|stop|toggle`
+  keeps the last 30 s (5 to 300, `--replay-seconds`) in a ring of two-second
+  pieces; Super+Alt+Print or `--replay save` writes them without encoding
+  again.
+- Camera background blur: `--camera-blur` (a copy after saving) and
+  `--blur-background FILE`, with a small person model built into the
+  program (MediaPipe Selfie Segmentation, Apache 2.0) run on the CPU. Nothing
+  is downloaded or sent anywhere.
+- New config keys: `show_keys`, `show_clicks`, `zoom_clicks`, `camera_blur`,
+  `track_input`, `voice`, `annotate_key`, `replay_seconds`, `replay_audio`,
+  `replay_key`; profiles take `show_keys`, `show_clicks`, `zoom_clicks`,
+  `camera_blur`, `voice` and mode `audio`.
+
+### Added: editor
+- Keyframes for zoom, position, opacity and volume with five easings (A,
+  Shift+A, `,` and `.`), shown as diamonds on the timeline and in the panel.
+- Auto zoom to the clicks of a NIRUCLIP recording (G, or Auto zoom in the
+  panel), and `niruclip edit --export REC.mkv --auto-zoom [--zoom L]
+  [--notify]`.
+- Film shapes 16:9, 9:16, 1:1 and 4:5 (Ctrl+F and the export dialog), with
+  per-clip framing: fill placed by position, fit on a blurred copy, or fit
+  with bars.
+- Freeze frames (H), clips played backwards with their sound, and
+  stabilisation (vidstab with a cached analysis step, deshake otherwise).
+- Colour looks with a strength, and `.cube` LUTs; a missing LUT is reported
+  and the export still runs.
+- Green screen for picture in picture (green, blue, or the colour picked
+  from the edges).
+- Films larger than 2560x1440 get a 720p editing copy in the background for
+  a smooth preview, with progress in the media list; exports use the
+  original.
+- `edit --export` never overwrites an existing `--output` and can notify
+  when done (`--notify`).
+
+### Changed
+- Projects are schema 5; older projects open unchanged.
+- Release assets include `niruclip-tools.desktop`.
+
 ## 0.15.0 (2026-12-12)
 
 ### Changed
