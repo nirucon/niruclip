@@ -52,6 +52,24 @@ sources are never changed. See [Editing](#editing).
   reopened in another mode (twice by default) before NIRUCLIP warns. The
   result is always one playable file.
 - `--check-camera` and a live `--preview` of the overlay.
+- Sound only (`--audio-only`): a podcast or voice note from the microphone,
+  the desktop or both, saved as `.mka`, with the microphone treated for
+  speech (rumble filter, light noise reduction, de-essing, gentle
+  compression) and the raw tracks kept.
+- Tutorials: the keys you press (`--show-keys`, shortcuts only or all) and
+  your clicks (`--show-clicks`) shown on the screen while you record, a
+  cursor and click log beside every screen recording (`NAME.input.json`),
+  and a copy that glides in where you click (`--zoom-clicks`).
+- Draw on the screen while you record: Super+Alt+A (or
+  `niruclip --annotate`) gives a transparent layer with pen, arrow,
+  rectangle and ellipse in the NIRUX colours.
+- A replay buffer (off by default): `niruclip --replay start` keeps the last
+  30 s (5 to 300) in a small ring of pieces, and Super+Alt+Print or
+  `niruclip --replay save` writes them to a file.
+- Camera background blur (`--camera-blur`, `--blur-background FILE`): what
+  is behind you is blurred in a copy made after saving, with a small person
+  model built into the program. It runs on the CPU, nothing is downloaded or
+  sent anywhere.
 - `--export mp4|gif` (with `--from`/`--to` trimming) and `--share` through
   NIRU Share.
 - `share`, `small` and `quality` presets that never upscale a smaller screen.
@@ -61,7 +79,8 @@ sources are never changed. See [Editing](#editing).
 - Crash-safe output: `.part.mkv` files, validation before rename, and
   `--recover` for interrupted recordings, including a lossless remux after a
   power loss.
-- Saved profiles plus four built-ins, and a configurable default profile.
+- Saved profiles plus six built-ins (including `podcast` and `tutorial`),
+  and a configurable default profile.
 - Free-space checks: a warning below 2 GB, a clean stop below 500 MB.
 - Frame drop/duplication monitoring in `--status` and NIRUBAR.
 - Countdown, start and result notifications.
@@ -122,6 +141,14 @@ niruclip --preview --camera-shape circle --mirror
 niruclip --export mp4
 niruclip --export gif --from 3 --to 9
 niruclip --share
+niruclip --audio-only --audio mic                 # a podcast: NAME.mka
+niruclip --profile tutorial                       # keys, clicks and a zoomed copy
+niruclip --full --show-keys --show-clicks
+niruclip --annotate                               # draw on the screen (Super+Alt+A)
+niruclip --replay start                           # keep the last 30 s
+niruclip --replay save                            # (Super+Alt+Print)
+niruclip --replay stop
+niruclip --blur-background ~/Videos/talk.mkv      # NAME-blur.mp4
 ```
 
 | Option | Values |
@@ -146,6 +173,14 @@ niruclip --share
 | Output | `--output PATH` (file or directory) |
 | Screen | `--screen OUTPUT` (connected RandR output for full/overlay) |
 | Profile | `--profile NAME` |
+| Sound only | `--audio-only` with `--audio mic`, `desktop` or `both`; `--voice on` (default) or `off` |
+| Keys on screen | `--show-keys shortcuts` (Ctrl, Alt or Super combinations, Enter, Tab, Esc, arrows), `all`, `off` (default) |
+| Clicks on screen | `--show-clicks`, `--no-show-clicks` (default) |
+| Zoom to clicks | `--zoom-clicks`: after saving, `NAME-zoom.mp4` that glides in where you click |
+| Input log | on by default for screen recordings; `--no-input-track` turns it off |
+| Draw on screen | `--annotate [on\|off\|toggle]`; Super+Alt+A while recording |
+| Replay buffer | `--replay start\|save\|stop\|toggle\|status`, `--replay-seconds 5..300` (30), `--replay-audio none\|mic\|desktop\|both` (desktop) |
+| Background blur | `--camera-blur` (a blurred copy after saving), `--blur-background FILE` |
 | Notifications | `--no-notify` |
 
 `--full` records the primary RandR output. `--window` records a selected
@@ -161,6 +196,34 @@ slides without the presenter view. Details in
 Recordings go to `~/Videos/NIRUCLIP-YYYY-MM-DD_HH-MM-SS.mkv` unless
 `NIRUCLIP_OUTPUT` or `--output` says otherwise. Existing files are never
 overwritten.
+
+### Tutorials, drawing and the replay buffer
+
+`--show-keys` draws the keys you press in a small pill at the bottom of the
+screen, so they are in the recording (`shortcuts`, the default value, shows
+only combinations and keys such as Enter, never what you type in a text;
+`all` shows everything). `--show-clicks` draws a short ring where you click
+(the accent colour for the left button, amber for the right). Both are
+click-through windows that the recording sees and nothing else does.
+
+Every screen recording also gets `NAME.input.json`: the cursor (20 times a
+second), the clicks and the shortcuts, on the recording's own clock (pauses
+left out). The editor's auto zoom (G) uses it, and `--zoom-clicks` makes
+`NAME-zoom.mp4` with it in the background after saving.
+
+While recording, Super+Alt+A opens a drawing layer over the screen: drag to
+draw, 1 to 6 picks a colour, P pen, A arrow, R rectangle, E ellipse, + and -
+the width, Z or a right click undoes, C clears. Esc gives the mouse back
+and keeps the drawing on the screen; Super+Alt+A again draws more, and Q
+clears and closes it. It closes by itself when the recording stops.
+`niruclip --annotate` works without a recording too.
+
+`niruclip --replay start` keeps the last 30 seconds of the screen (and the
+desktop sound) in a ring of two-second pieces under `~/.cache/niruclip`,
+using the hardware encoder when there is one. Super+Alt+Print or
+`niruclip --replay save` writes them to `NIRUCLIP-replay-DATE.mkv` without
+encoding again; `niruclip --replay stop` removes the ring. It is off until
+you start it, and nothing is kept after a stop.
 
 The details of encoding, pause/resume, recovery, the state file, audio mixing,
 disk-space checks and exit codes are in [docs/REFERENCE.md](docs/REFERENCE.md).
@@ -418,6 +481,8 @@ Built-in profiles:
 | `screen-camera` | Full screen with camera overlay and microphone |
 | `camera-mic` | Camera only with microphone |
 | `screen-desktop` | Full screen with desktop audio |
+| `podcast` | Sound only: the microphone, treated for speech |
+| `tutorial` | Full screen and microphone, shortcuts and clicks shown, a zoomed copy |
 
 `--save-profile NAME` saves the current choices (letters, digits, dot, dash and
 underscore). A `default_profile` applies when no `--profile` is given;
@@ -428,10 +493,20 @@ schema = 1
 default_profile = "screen-mic"
 encoder = "auto"            # auto, software or vaapi
 mic = "default"             # optional: default, a source name or part of its description
+show_keys = "off"           # off, shortcuts, all
+show_clicks = false
+zoom_clicks = false
+camera_blur = false
+track_input = true          # NAME.input.json beside screen recordings
+voice = true                # sound only: treat the microphone for speech
+annotate_key = "super+alt+a"      # "" grabs nothing
+replay_seconds = 30         # 5..300
+replay_audio = "desktop"    # none, mic, desktop, both
+replay_key = "super+alt+Print"    # "" grabs nothing
 
 [profiles.demo]
 description = "Custom capture profile"
-mode = "full"               # full, region, window, webcam-only
+mode = "full"               # full, region, window, webcam-only, audio
 audio = "desktop"           # none, mic, desktop, both
 mic = "UMC1820"             # optional; absent means the system default source
 mic_channels = "1,2"        # optional: N (mono), N,M (stereo) or all
@@ -445,6 +520,7 @@ camera = "/dev/v4l/by-path/pci-0000:c4:00.4-usb-0:1:1.0-video-index0"  # optiona
 camera_shape = "circle"     # rounded, circle, rect
 camera_mirror = false
 camera_border = "theme"     # theme, none or RRGGBB
+show_keys = "shortcuts"     # also show_clicks, zoom_clicks, camera_blur, voice
 ```
 
 ### Choosing the microphone

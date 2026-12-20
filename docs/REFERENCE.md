@@ -410,6 +410,115 @@ reopens the source by name, which PipeWire answers with the default source.
 limiter (`alimiter=limit=0.95:level=0`). The limiter only engages when the sum of
 both sources would clip; it adds no automatic gain.
 
+## Sound only
+
+`--audio-only` (mode `audio` in a profile) records no picture. The file is
+Matroska audio, `NAME.mka` (while recording `NAME.part.mkv`), AAC 192 kb/s,
+and pause, resume, recovery and the disk checks work as for video.
+
+| `--audio` | Tracks, in order |
+|---|---|
+| `mic` | Voice (treated), Mic (raw) |
+| `desktop` | Desktop |
+| `both` | Mix (treated voice and desktop, peak limited), Mic (raw), Desktop |
+
+The treatment is the editor's voice chain (high-pass at 80 Hz, light noise
+reduction, de-essing and a gentle compressor); `--voice off` or `voice = false`
+records the microphone as it is. A camera choice is ignored.
+
+## Input tracking and on-screen overlays
+
+Screen recordings (not `--window-id`) start a small input thread: XInput 2
+raw events on the root window for buttons and keys (all devices), and the
+pointer read 20 times a second. It costs well under one per cent of a core.
+
+`NAME.input.json` is written beside the saved recording (schema 1):
+
+```json
+{"schema":1,"video":[1920,1080],"fps":30,
+ "cursor":[[0.001,960,540],[2.428,400,300]],
+ "clicks":[[2.707,400,300,1]],
+ "keys":[[3.025,"Ctrl+S"]]}
+```
+
+Times are seconds on the recording's timeline (a pause is left out, and a
+click while paused is not kept); positions are pixels of the recorded
+picture, so a region or a scaled preset is already accounted for. `keys` is
+present only with `--show-keys` and holds what was shown. `--no-input-track`
+or `track_input = false` writes no file.
+
+`--show-keys` draws a rounded pill at the bottom centre in the NIRUX theme
+(background, text and an accent line). `shortcuts` shows combinations with
+Ctrl, Alt or Super, and Enter, Tab, Escape, Backspace, Delete, the arrows and
+function keys; plain typing is never shown. `all` shows typing as text. A
+key repeated within a second becomes `×N`; the pill fades after 1.8 s.
+`--show-clicks` draws a ring for 380 ms at each click: the accent colour for
+the left and middle button, the warning colour for the right. Both overlays
+are override-redirect windows with an empty input shape, so clicks go
+through them.
+
+`--zoom-clicks` runs `niruclip edit --export NAME.mkv --auto-zoom --format
+mp4 --output NAME-zoom.mp4 --notify` at low priority after saving; the
+recording itself is never changed.
+
+## Drawing on the screen
+
+`niruclip --annotate [on|off|toggle]` (Super+Alt+A while a screen recording
+runs; `annotate_key` changes or turns off the key) covers the screen with a
+transparent window whose shape is the drawing itself, so only the strokes
+are drawn over the desktop and recorded.
+
+| Key | Action |
+|---|---|
+| drag | draw with the current tool |
+| 1 to 6 | accent, error, warning, success, white, black |
+| P, A, R, E | pen, arrow, rectangle, ellipse |
+| + / - | wider / thinner |
+| Z, right click | undo |
+| C | clear |
+| Esc | keep the drawing, give the mouse and keyboard back |
+| Q | clear and close |
+
+While drawing, NIRUCLIP holds the pointer and keyboard; after Esc the
+drawing stays and input goes to the desktop again. Super+Alt+A or
+`--annotate` toggles back to drawing. The layer is closed when the
+recording that opened it stops. Its pid is in
+`$XDG_RUNTIME_DIR/niruclip-annotate.pid`.
+
+## Replay buffer
+
+`niruclip --replay start` runs one ffmpeg that writes the screen (scaled to
+the share preset) as two-second MPEG-TS pieces in a ring,
+`$XDG_CACHE_HOME/niruclip/replay-PID/`, with ceil(seconds / 2) + 3 pieces
+(VAAPI when it works, else x264 ultrafast; AAC for the sound). A forced key
+frame every two seconds makes each piece start cleanly.
+
+`--replay save`, SIGUSR1 or Super+Alt+Print (`replay_key`) copies the newest
+pieces, joins them without encoding and writes
+`NIRUCLIP-replay-YYYY-MM-DD_HH-MM-SS.mkv` in the output directory, a little
+longer than the chosen length. `--replay stop` (or SIGTERM) ends it and
+removes the ring. `--replay status` prints whether it runs; the state is in
+`$XDG_STATE_HOME/niruclip/replay.json`. A replay buffer and a recording can
+run at the same time; they are separate captures.
+
+## Background blur
+
+`--blur-background FILE` (and `--camera-blur` after a recording) writes
+`NAME-blur.mp4`. The person mask comes from MediaPipe Selfie Segmentation
+(landscape, 256x144, Apache 2.0, about 250 KB), built into the program and
+run by NIRUCLIP's own small interpreter on the CPU (about 35 ms a mask on one
+core; a mask every other frame, smoothed over time). The masks are written as
+a small lossless video, then ffmpeg blends a blurred copy of the picture
+behind the person (`gblur` and `maskedmerge`) and the camera is put back in
+its corner as recorded.
+
+A recording with the camera on its own track gets only the camera blurred;
+any other file is treated as a camera picture and blurred whole.
+`--camera-blur` puts the camera on its own track when it would otherwise be
+burned into the picture, so the blurred copy can be made; the `.mkv` then
+has the clean screen and the camera track, as with
+`--camera-track separate`. The blur is not applied live while recording.
+
 ## Disk space
 
 Before a recording starts, and every 30 seconds while recording (one `statvfs`
