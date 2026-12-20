@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=NIRUCLIP Video Tools
+GenericName=Video Tools
+Comment=Trim, compress, convert, rotate, merge or speed up a video, or make a GIF or take out the sound
+Exec=niruclip tools %F
+Icon=niruclip
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-flv;video/3gpp;
+Keywords=video;trim;compress;convert;gif;rotate;merge;speed;audio;shrink;cut;
+StartupWMClass=niruclip-tools
+X-KDE-InitialPreference=1
