@@ -2740,6 +2740,145 @@ mod tests {
     }
 
     #[test]
+    fn keyframes_become_eased_expressions() {
+        use super::super::keys::Key;
+        let mut p = project();
+        let m = &mut p.clips[0].motion;
+        m.zoom_keys = vec![
+            Key {
+                at: 1.0,
+                v: 1.0,
+                ease: 1,
+            },
+            Key {
+                at: 4.0,
+                v: 2.0,
+                ease: 0,
+            },
+        ];
+        m.x_keys = vec![
+            Key {
+                at: 1.0,
+                v: 50.0,
+                ease: 0,
+            },
+            Key {
+                at: 4.0,
+                v: 80.0,
+                ease: 0,
+            },
+        ];
+        m.opacity_keys = vec![
+            Key {
+                at: 2.0,
+                v: 1.0,
+                ease: 0,
+            },
+            Key {
+                at: 3.0,
+                v: 0.0,
+                ease: 0,
+            },
+        ];
+        m.volume_keys = vec![
+            Key {
+                at: 0.0,
+                v: 1.0,
+                ease: 4,
+            },
+            Key {
+                at: 5.0,
+                v: 0.0,
+                ease: 0,
+            },
+        ];
+        let plan = plan(&p, &settings(Format::Mp4)).unwrap();
+        let g = graph(plan.main()).to_string();
+        assert!(g.contains("zoompan=z='"), "{g}");
+        assert!(g.contains("if(lt(it,"), "{g}");
+        assert!(g.contains("volume='"), "{g}");
+        assert!(g.contains(":eval=frame"), "{g}");
+        assert!(g.contains("[op0]"), "{g}");
+        assert!(
+            !g.contains("geq=") || g.contains("2x2") || g.contains("s=2x2"),
+            "{g}"
+        );
+    }
+
+    #[test]
+    fn stabilise_reverse_and_freeze_reach_the_graph() {
+        let mut p = project();
+        p.clips[0].stabilise = 2;
+        p.clips[0].end = 5.0;
+        p.clips[1].reverse = true;
+        p.clips[1].end = 5.0;
+        let frozen = Clip::freeze(0, 3.0, 2.0);
+        p.clips.push(frozen);
+        let plan = plan(&p, &settings(Format::Mp4)).unwrap();
+        let g = graph(plan.main()).to_string();
+        if has_vidstab() {
+            assert!(g.contains("vidstabtransform=input="), "{g}");
+            assert!(plan
+                .steps
+                .iter()
+                .any(|s| s.args.join(" ").contains("vidstabdetect")));
+        } else {
+            assert!(g.contains("deshake"), "{g}");
+        }
+        assert!(g.contains("reverse") && g.contains("areverse"), "{g}");
+        // Five seconds backwards: three chunks of at most two seconds.
+        assert!(g.contains("concat=n=3"), "{g}");
+        assert!(g.contains("trim=end_frame=1"), "{g}");
+        assert!(g.contains("tpad=stop_mode=clone"), "{g}");
+        assert_eq!(p.duration(), 12.0);
+    }
+
+    #[test]
+    fn looks_luts_chroma_and_shapes() {
+        let mut p = project();
+        p.clips[0].effects.look = 1;
+        p.clips[0].effects.look_strength = 0.5;
+        p.clips[1].effects.look = LOOK_LUT;
+        p.clips[1].effects.lut = Some(PathBuf::from("/nowhere/look.cube"));
+        let plan = plan(&p, &settings(Format::Mp4)).unwrap();
+        let g = graph(plan.main()).to_string();
+        assert!(g.contains("colorbalance") || g.contains("curves"), "{g}");
+        assert!(g.contains("blend=all_mode=normal:all_opacity=0.500"), "{g}");
+        assert!(!g.contains("lut3d"), "a missing LUT is left out: {g}");
+        let cube = std::env::temp_dir().join(format!("niruclip-{}.cube", std::process::id()));
+        std::fs::write(&cube, "LUT_3D_SIZE 2\n").unwrap();
+        p.clips[1].effects.lut = Some(cube.clone());
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("lut3d=file="), "{g}");
+        let _ = std::fs::remove_file(&cube);
+        // A green screen behind the camera.
+        p.clips[0].pip.mode = 2;
+        p.clips[0].pip.media = Some(1);
+        p.clips[0].pip.key = 1;
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("chromakey=0x00b140:0.150:0.080"), "{g}");
+        assert!(g.contains("alphamerge"), "{g}");
+        // A vertical film fills 1080x1920, a square one 1080x1080.
+        p.aspect = 2;
+        assert_eq!(frame(&p, 0, Format::Mp4).0, 1080);
+        assert_eq!(frame(&p, 0, Format::Mp4).1, 1920);
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("crop=1080:1920:"), "{g}");
+        p.clips[0].frame = 2;
+        let g = graph(plan_of(&p).main()).to_string();
+        assert!(g.contains("boxblur=8:2"), "{g}");
+        p.aspect = 3;
+        assert_eq!(
+            (frame(&p, 720, Format::Mp4).0, frame(&p, 720, Format::Mp4).1),
+            (720, 720)
+        );
+    }
+
+    fn plan_of(p: &Project) -> Plan {
+        plan(p, &settings(Format::Mp4)).unwrap()
+    }
+
+    #[test]
     fn titles_hide_zoom_logo_and_cards_reach_the_picture() {
         let mut p = project();
         let e = &mut p.clips[0].effects;

@@ -1257,6 +1257,12 @@ impl Project {
 
     /// The film's picture size before an export size is chosen: the first
     /// clip's, or its short side in the chosen shape.
+    /// The film's own shape as width / height (None: as the first clip).
+    pub fn aspect_ratio(&self) -> Option<f64> {
+        let (_, w, h) = ASPECTS.get(self.aspect as usize).copied()?;
+        (w > 0 && h > 0).then(|| f64::from(w) / f64::from(h))
+    }
+
     pub fn frame_size(&self) -> (u32, u32) {
         let (w, h) = if self.width > 0 && self.height > 0 {
             (self.width, self.height)
@@ -1660,6 +1666,70 @@ mod tests {
         assert_eq!(p.loudness, 0, "an old film keeps its sound");
         assert_eq!(Project::default().loudness, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_schema_4_project_loads_unchanged_and_saves_lean() {
+        let dir = std::env::temp_dir().join(format!("niruclip-schema4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("four.niruclip");
+        std::fs::write(
+            &file,
+            r#"{"schema":4,"media":[{"path":"/v/a.mkv","duration":9,"has_video":true,"has_audio":true}],
+            "clips":[{"media":0,"start":1,"end":6,"speed":1.5,"volume":0.8,
+            "effects":{"zoom_area":[10,10,50,50],"zoom_start":1,"zoom_length":2}}],"loudness":2}"#,
+        )
+        .unwrap();
+        let p = Project::load(&file).unwrap();
+        let c = &p.clips[0];
+        assert_eq!((c.start, c.end, c.speed, c.volume), (1.0, 6.0, 1.5, 0.8));
+        assert!(c.motion.is_default() && !c.reverse && c.hold == 0.0 && c.stabilise == 0);
+        assert_eq!(c.effects.look, 0);
+        assert_eq!(p.aspect, 0);
+        assert_eq!(p.loudness, 2);
+        assert_eq!(p.frame_size(), (0, 0).max(p.frame_size()));
+        let json = serde_json::to_string(&p).unwrap();
+        for new in [
+            "motion",
+            "reverse",
+            "hold",
+            "stabilise",
+            "aspect",
+            "look",
+            "key_blend",
+        ] {
+            assert!(
+                !json.contains(&format!("\"{new}\"")),
+                "{new} is left out when unused: {json}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freeze_and_reverse_clips_split_and_map_time() {
+        let mut p = Project::default();
+        let m = p.add_media(Media {
+            path: "/v/a.mkv".into(),
+            duration: 10.0,
+            has_video: true,
+            ..Media::default()
+        });
+        p.clips.push(Clip::freeze(m, 4.0, 3.0));
+        assert!(p.clips[0].is_freeze());
+        assert_eq!(p.clips[0].length(), 3.0);
+        assert_eq!(p.clips[0].source_at(2.0), 4.0);
+        let r = p.split(1.0).unwrap();
+        assert_eq!((p.clips[0].length(), p.clips[r].length()), (1.0, 2.0));
+        let mut b = Clip::new(m, 2.0, 6.0);
+        b.reverse = true;
+        assert_eq!(b.source_at(0.0), 6.0);
+        assert_eq!(b.source_at(4.0), 2.0);
+        assert_eq!(b.local_of(5.0), 1.0);
+        p.clips = vec![b];
+        let r = p.split(1.0).unwrap();
+        assert_eq!((p.clips[0].start, p.clips[0].end), (5.0, 6.0));
+        assert_eq!((p.clips[r].start, p.clips[r].end), (2.0, 5.0));
     }
 
     #[test]
