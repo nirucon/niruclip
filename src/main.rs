@@ -2,6 +2,7 @@ mod camera;
 mod edit;
 mod mic;
 mod sound;
+mod tools;
 mod window;
 
 use serde::{Deserialize, Serialize};
@@ -2807,7 +2808,10 @@ Usage: niruclip --full|--region|--window|--window-id ID|--webcam-only [options]\
        niruclip --list-profiles | --save-profile NAME | --list-mics [--json]\n\
        niruclip --check-camera | --preview\n\
        niruclip --export mp4|gif [--input FILE] [--from S] [--to S] | --share [--input FILE]\n\
-       niruclip edit [FILE...]          the video editor (see niruclip edit --help)\n\n\
+       niruclip edit [FILE...]          the video editor (see niruclip edit --help)\n\
+       niruclip tools [FILE...]         quick video tools in a window\n\
+       niruclip tool trim|compress|convert|audio|rotate|gif|merge|speed FILE ...\n\
+                                        the same tools on the command line\n\n\
 Options:\n\
   --audio none|mic|desktop|both\n\
   --mic SOURCE|default              microphone: source name or part of its description\n\
@@ -6249,6 +6253,12 @@ fn main() {
     let result = (|| -> Result<(), String> {
         if argv.first().map(String::as_str) == Some("edit") {
             return edit::run(&argv[1..]);
+        }
+        if argv.first().map(String::as_str) == Some("tool") {
+            std::process::exit(tools::cli(&argv[1..]));
+        }
+        if argv.first().map(String::as_str) == Some("tools") {
+            return tools::window(&argv[1..]);
         }
         if argv.iter().any(|arg| arg == "--version") {
             println!("NIRUCLIP {VERSION}");
