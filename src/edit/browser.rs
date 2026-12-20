@@ -17,6 +17,8 @@ pub enum Purpose {
     ExportFolder,
     /// A picture over the whole film.
     Logo,
+    /// A colour look as a 3D LUT (.cube).
+    Lut,
 }
 
 impl Purpose {
@@ -29,6 +31,7 @@ impl Purpose {
             Purpose::MediaFolder => "Folder to open media from",
             Purpose::ExportFolder => "Folder to export to",
             Purpose::Logo => "A logo or picture over the film",
+            Purpose::Lut => "A colour look (.cube LUT)",
         }
     }
 
@@ -92,6 +95,7 @@ impl Browser {
             Purpose::Logo => {
                 super::probe::IMAGE_EXT.contains(&super::probe::extension(path).as_str())
             }
+            Purpose::Lut => super::probe::extension(path) == "cube",
             Purpose::MediaFolder | Purpose::ExportFolder => false,
         }
     }

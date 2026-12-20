@@ -26,6 +26,8 @@ pub enum Ready {
     Peaks(PathBuf, Vec<u8>),
     /// A side file for the live preview is made (or could not be).
     Proxy(bool),
+    /// How far an editing copy has come, 0..1.
+    Progress(PathBuf, f32),
 }
 
 /// Side files the live preview plays from, made once by ffmpeg.
@@ -44,6 +46,21 @@ pub enum ProxyKind {
         h: u32,
         length: f64,
     },
+    /// The frame at `at` held `length` seconds, with silence.
+    Freeze { at: f64, length: f64 },
+    /// `start..end` backwards, small, with its sound backwards.
+    Reverse { start: f64, end: f64, audio: bool },
+    /// A 720p copy of a large film for smooth editing (`duration` for the
+    /// progress).
+    Small { duration: f64 },
+}
+
+/// Whether a media file gets a small editing copy: larger than 2560x1440.
+pub fn wants_small(m: &super::project::Media) -> bool {
+    m.has_video
+        && !m.still
+        && !m.is_card()
+        && u64::from(m.width) * u64::from(m.height) > 2560 * 1440
 }
 
 pub struct Cache {
@@ -57,9 +74,11 @@ pub struct Cache {
     proxy_ready: bool,
     tx: Sender<Ready>,
     pub rx: Receiver<Ready>,
+    /// Editing copies being made: how far, 0..1.
+    pub progress: HashMap<PathBuf, f32>,
 }
 
-fn key(path: &Path) -> String {
+pub(crate) fn key(path: &Path) -> String {
     let meta = std::fs::metadata(path).ok();
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mtime = meta
@@ -93,6 +112,7 @@ impl Cache {
             proxy_ready: false,
             tx,
             rx,
+            progress: HashMap::new(),
         }
     }
 
@@ -102,6 +122,14 @@ impl Cache {
             return;
         }
         self.asked.insert(media.path.clone(), ());
+        if wants_small(media) {
+            let _ = self.proxy(
+                &media.path,
+                &ProxyKind::Small {
+                    duration: media.duration,
+                },
+            );
+        }
         let base = self.dir.join(key(&media.path));
         let (path, duration, w, h) = (
             media.path.clone(),
@@ -165,6 +193,24 @@ impl Cache {
                 colour & 0xffffff,
                 length * 1000.0
             ),
+            ProxyKind::Freeze { at, length } => {
+                format!(
+                    "{}-f{:.0}-{:.0}.mkv",
+                    key(path),
+                    at * 1000.0,
+                    length * 1000.0
+                )
+            }
+            ProxyKind::Reverse { start, end, audio } => format!(
+                "{}-r{:.0}-{:.0}-{}.mkv",
+                key(path),
+                start * 1000.0,
+                end * 1000.0,
+                u8::from(*audio)
+            ),
+            ProxyKind::Small { .. } => {
+                return self.small(path, kind);
+            }
         };
         let file = self.dir.join("live").join(name);
         if file.is_file() {
@@ -178,6 +224,31 @@ impl Cache {
         let (path, kind) = (path.to_path_buf(), kind.clone());
         std::thread::spawn(move || {
             let ok = make_proxy(&path, &kind, &file);
+            let _ = tx.send(Ready::Proxy(ok));
+        });
+        None
+    }
+
+    /// The 720p editing copy of a large film, in `proxy/`; made once with
+    /// its progress on `rx`.
+    fn small(&mut self, path: &Path, kind: &ProxyKind) -> Option<PathBuf> {
+        let file = self
+            .dir
+            .join("proxy")
+            .join(format!("{}-720.mkv", key(path)));
+        if file.is_file() {
+            return Some(file);
+        }
+        if self.proxies.contains_key(&file) {
+            return None;
+        }
+        self.proxies.insert(file.clone(), true);
+        self.progress.insert(path.to_path_buf(), 0.0);
+        let tx = self.tx.clone();
+        let (path, kind) = (path.to_path_buf(), kind.clone());
+        std::thread::spawn(move || {
+            let ok = make_proxy_tracked(&path, &kind, &file, &tx);
+            let _ = tx.send(Ready::Progress(path, if ok { 1.0 } else { -1.0 }));
             let _ = tx.send(Ready::Proxy(ok));
         });
         None
@@ -238,6 +309,13 @@ impl Cache {
                     self.peaks.insert(p, v);
                 }
                 Ready::Proxy(ok) => self.proxy_ready |= ok,
+                Ready::Progress(p, f) => {
+                    if f >= 1.0 {
+                        self.progress.remove(&p);
+                    } else {
+                        self.progress.insert(p, f);
+                    }
+                }
             }
         }
         any
@@ -377,8 +455,162 @@ fn make_proxy(path: &Path, kind: &ProxyKind, file: &Path) -> bool {
                 &output,
             ])
         }
+        ProxyKind::Freeze { at, length } => {
+            let (at, t) = (format!("{at:.3}"), format!("{length:.3}"));
+            let pad = format!(
+                "trim=end_frame=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={t},\
+                 scale='min(1280,iw)':-2,format=yuv420p"
+            );
+            ffmpeg(&[
+                "-ss",
+                &at,
+                "-i",
+                &input,
+                "-f",
+                "lavfi",
+                "-t",
+                &t,
+                "-i",
+                "anullsrc=r=48000:cl=stereo",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a",
+                "-vf",
+                &pad,
+                "-t",
+                &t,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "stillimage",
+                "-c:a",
+                "aac",
+                &output,
+            ])
+        }
+        ProxyKind::Reverse { start, end, audio } => {
+            // In chunks, as the export does: a whole clip turned round at
+            // once would sit in memory.
+            let mut args: Vec<String> = Vec::new();
+            let mut chunks = Vec::new();
+            let mut a = *start;
+            while a < end - 1e-3 {
+                let b = (a + 2.0).min(*end);
+                chunks.push((a, b));
+                a = b;
+            }
+            chunks.reverse();
+            let mut graph = String::new();
+            let mut join = String::new();
+            for (k, (a, b)) in chunks.iter().enumerate() {
+                args.extend([
+                    "-ss".into(),
+                    format!("{a:.3}"),
+                    "-t".into(),
+                    format!("{:.3}", b - a),
+                    "-i".into(),
+                    input.clone(),
+                ]);
+                graph.push_str(&format!(
+                    "[{k}:v]scale='min(960,iw)':-2,format=yuv420p,reverse,setpts=PTS-STARTPTS[v{k}];"
+                ));
+                join.push_str(&format!("[v{k}]"));
+                if *audio {
+                    graph.push_str(&format!(
+                        "[{k}:a:0]areverse,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a{k}];"
+                    ));
+                    join.push_str(&format!("[a{k}]"));
+                }
+            }
+            graph.push_str(&format!(
+                "{join}concat=n={}:v=1:a={}[v]{}",
+                chunks.len(),
+                u8::from(*audio),
+                if *audio { "[a]" } else { "" }
+            ));
+            args.extend(["-filter_complex".into(), graph, "-map".into(), "[v]".into()]);
+            if *audio {
+                args.extend(["-map".into(), "[a]".into(), "-c:a".into(), "aac".into()]);
+            }
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "ultrafast".into(),
+                "-crf".into(),
+                "28".into(),
+                "-g".into(),
+                "15".into(),
+                output.clone(),
+            ]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            ffmpeg(&refs)
+        }
+        ProxyKind::Small { .. } => false,
     };
     let ok = ok && std::fs::rename(&tmp, file).is_ok();
+    let _ = std::fs::remove_file(&tmp);
+    ok
+}
+
+/// A proxy made with its progress sent on `tx` (the editing copy).
+fn make_proxy_tracked(path: &Path, kind: &ProxyKind, file: &Path, tx: &Sender<Ready>) -> bool {
+    let ProxyKind::Small { duration } = kind else {
+        return make_proxy(path, kind, file);
+    };
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = file.with_extension("part.mkv");
+    let child = Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
+        .args(["-progress", "pipe:1", "-nostats", "-threads", "3", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-vf",
+            "scale=-2:'min(720,ih)',format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "26",
+            "-g",
+            "15",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    if let Some(out) = child.stdout.take() {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if let Some(us) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = us.trim().parse::<f64>() {
+                    let f = (us / 1e6 / duration.max(0.1)).clamp(0.0, 0.99) as f32;
+                    let _ = tx.send(Ready::Progress(path.to_path_buf(), f));
+                }
+            }
+        }
+    }
+    let ok =
+        child.wait().map(|s| s.success()).unwrap_or(false) && std::fs::rename(&tmp, file).is_ok();
     let _ = std::fs::remove_file(&tmp);
     ok
 }

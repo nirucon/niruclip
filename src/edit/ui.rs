@@ -3,9 +3,12 @@ use super::browser::{human_size, Browser, Purpose};
 use super::export::{self, Format, HEIGHTS};
 use super::gfx::{Canvas, Text};
 use super::job::Job;
+use super::keys::{Prop, EASES};
 use super::media::{Cache, PEAKS_PER_SECOND, THUMB_H};
 use super::mpv::{self, Mpv, Timeline};
-use super::project::{AudioClip, Clip, History, Media, Project, Transition, PIP_BORDERS};
+use super::project::{
+    AudioClip, Clip, History, Media, Project, Transition, FRAMES, LOOKS, LOOK_LUT, PIP_BORDERS,
+};
 use super::record::{self, Recording};
 use super::{analyze, probe, Settings, Theme};
 use nirufont_icons as nf;
@@ -147,6 +150,8 @@ enum Hit {
     Choice(usize, usize),
     Limit(usize),
     CaptionMode(usize),
+    /// The film's shape in the export dialog.
+    Shape(usize),
     /// A row in the caption or font list.
     ListRow(usize),
     /// The still in the area picker.
@@ -320,11 +325,43 @@ enum Param {
     MusicVolume,
     MusicFadeIn,
     MusicFadeOut,
+    Hold,
+    Reverse,
+    Stabilise,
+    Look,
+    LookStrength,
+    LutFile,
+    Zoom,
+    PosX,
+    PosY,
+    Opacity,
+    Easing,
+    Frame,
+    AutoZoom,
+    PipKey,
+    PipKeySimilarity,
+    PipKeyBlend,
+}
+
+thread_local! {
+    /// The source second of the playhead in the clip the panel shows: the
+    /// time keyframed settings are read and set at (NaN: the fixed value).
+    static KEY_AT: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::NAN) };
+}
+
+fn key_at() -> f64 {
+    KEY_AT.with(|k| k.get())
+}
+
+fn set_key_at(at: f64) {
+    KEY_AT.with(|k| k.set(at));
 }
 
 /// Every clip setting, in the order the panel shows them.
-const ALL_CLIP_PARAMS: [Param; 52] = [
+const ALL_CLIP_PARAMS: [Param; 68] = [
     Param::Speed,
+    Param::Hold,
+    Param::Reverse,
     Param::Volume,
     Param::Mute,
     Param::FadeIn,
@@ -338,14 +375,25 @@ const ALL_CLIP_PARAMS: [Param; 52] = [
     Param::Brightness,
     Param::Contrast,
     Param::Saturation,
+    Param::Look,
+    Param::LookStrength,
+    Param::LutFile,
     Param::Blur,
     Param::Sharpen,
+    Param::Stabilise,
     Param::Rotate,
     Param::Mirror,
     Param::CropLeft,
     Param::CropTop,
     Param::CropRight,
     Param::CropBottom,
+    Param::Zoom,
+    Param::PosX,
+    Param::PosY,
+    Param::Opacity,
+    Param::Easing,
+    Param::Frame,
+    Param::AutoZoom,
     Param::ZoomArea,
     Param::ZoomStart,
     Param::ZoomLength,
@@ -356,6 +404,9 @@ const ALL_CLIP_PARAMS: [Param; 52] = [
     Param::HideLength,
     Param::Pip,
     Param::PlacePip,
+    Param::PipKey,
+    Param::PipKeySimilarity,
+    Param::PipKeyBlend,
     Param::PipShape,
     Param::PipBorder,
     Param::PipShadow,
@@ -388,9 +439,24 @@ fn clip_params(c: &Clip, m: &Media) -> Vec<Param> {
         .iter()
         .copied()
         .filter(|p| match p {
-            Param::Speed => !m.still,
-            Param::Volume | Param::Mute => m.has_audio && !m.still,
-            Param::Voice => m.has_audio && !m.still,
+            Param::Speed => !m.still && !c.is_freeze(),
+            Param::Hold => c.is_freeze(),
+            Param::Reverse => !m.still && !card && m.has_video && !c.is_freeze(),
+            Param::Stabilise => !m.still && !card && m.has_video && !c.is_freeze(),
+            Param::Look
+            | Param::Zoom
+            | Param::PosX
+            | Param::PosY
+            | Param::Opacity
+            | Param::Frame => !card && m.has_video,
+            Param::LookStrength => !card && e.look > 0,
+            Param::LutFile => !card && e.look == LOOK_LUT,
+            Param::Easing => c.motion.any_keys(),
+            Param::AutoZoom => !card && !m.still && super::autozoom::sidecar(&m.path).is_file(),
+            Param::PipKey => pip_on(c, m),
+            Param::PipKeySimilarity | Param::PipKeyBlend => pip_on(c, m) && c.pip.key > 0,
+            Param::Volume | Param::Mute => m.has_audio && !m.still && !c.is_freeze(),
+            Param::Voice => m.has_audio && !m.still && !c.is_freeze(),
             Param::DesktopVolume => m.split_tracks().is_some(),
             Param::SoundCut => m.has_audio && !m.still && c.transition.is_none(),
             Param::TransitionLength => c.transition.is_some(),
@@ -548,6 +614,58 @@ fn template_of(e: &super::project::Effects) -> usize {
         .unwrap_or(0)
 }
 
+/// The easing of the key at (or last before) a source second.
+fn ease_at(c: &Clip, at: f64) -> u8 {
+    let mut best: Option<(f64, u8)> = None;
+    for p in Prop::ALL {
+        for k in c.motion.keys(p) {
+            if (at.is_nan() || k.at <= at + 0.02) && best.map_or(true, |b| k.at >= b.0) {
+                best = Some((k.at, k.ease));
+            }
+        }
+    }
+    best.map(|b| b.1).unwrap_or(0)
+}
+
+/// Set the easing of the keys at (or last before) a source second.
+fn set_ease_at(c: &mut Clip, at: f64, ease: u8) {
+    let time = c
+        .key_times()
+        .into_iter()
+        .rev()
+        .find(|t| at.is_nan() || *t <= at + 0.02)
+        .or_else(|| c.key_times().first().copied());
+    let Some(time) = time else { return };
+    for p in Prop::ALL {
+        for k in c.motion.keys_mut(p) {
+            if (k.at - time).abs() < 0.02 {
+                k.ease = ease.min(4);
+            }
+        }
+    }
+}
+
+/// The mean colour of a picture's border pixels (RGB24), 0xRRGGBB.
+fn key_colour_of(rgb: &[u8], w: usize, h: usize) -> Option<u32> {
+    if rgb.len() < w * h * 3 {
+        return None;
+    }
+    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for y in 0..h {
+        for x in 0..w {
+            if x > 1 && x + 2 < w && y > 1 && y + 2 < h {
+                continue;
+            }
+            let k = (y * w + x) * 3;
+            r += u64::from(rgb[k]);
+            g += u64::from(rgb[k + 1]);
+            b += u64::from(rgb[k + 2]);
+            n += 1;
+        }
+    }
+    Some((((r / n) as u32) << 16) | (((g / n) as u32) << 8) | (b / n) as u32)
+}
+
 fn palette_index(list: &[(u32, &str)], colour: u32) -> usize {
     list.iter().position(|(c, _)| *c == colour).unwrap_or(0)
 }
@@ -555,7 +673,23 @@ fn palette_index(list: &[(u32, &str)], colour: u32) -> usize {
 impl Param {
     fn group(self) -> &'static str {
         match self {
-            Param::Speed | Param::Volume | Param::Mute | Param::FadeIn | Param::FadeOut => "Clip",
+            Param::Speed
+            | Param::Hold
+            | Param::Reverse
+            | Param::Volume
+            | Param::Mute
+            | Param::FadeIn
+            | Param::FadeOut => "Clip",
+            Param::Look | Param::LookStrength | Param::LutFile => "Picture",
+            Param::Stabilise => "Picture",
+            Param::Zoom
+            | Param::PosX
+            | Param::PosY
+            | Param::Opacity
+            | Param::Easing
+            | Param::Frame
+            | Param::AutoZoom => "Motion and keyframes",
+            Param::PipKey | Param::PipKeySimilarity | Param::PipKeyBlend => "Picture in picture",
             Param::Voice | Param::DesktopVolume | Param::SoundCut => "Sound",
             Param::Transition | Param::TransitionLength => "Transition into this clip",
             Param::CardColour => "Title card",
@@ -567,7 +701,9 @@ impl Param {
             | Param::Rotate
             | Param::Mirror => "Picture",
             Param::CropLeft | Param::CropTop | Param::CropRight | Param::CropBottom => "Crop",
-            Param::ZoomArea | Param::ZoomStart | Param::ZoomLength | Param::ZoomRamp => "Zoom",
+            Param::ZoomArea | Param::ZoomStart | Param::ZoomLength | Param::ZoomRamp => {
+                "Zoom into an area"
+            }
             Param::HideKind | Param::HideArea | Param::HideStart | Param::HideLength => {
                 "Hide part of the picture"
             }
@@ -642,6 +778,22 @@ impl Param {
             Param::TitlePosition => "Position",
             Param::TitleSize => "Size",
             Param::TextFade => "Fade",
+            Param::Hold => "Holds",
+            Param::Reverse => "Direction",
+            Param::Stabilise => "Steady",
+            Param::Look => "Look",
+            Param::LookStrength => "Look strength",
+            Param::LutFile => "LUT file",
+            Param::Zoom => "Zoom",
+            Param::PosX => "Position X",
+            Param::PosY => "Position Y",
+            Param::Opacity => "Opacity",
+            Param::Easing => "Easing",
+            Param::Frame => "Framing",
+            Param::AutoZoom => "Auto zoom",
+            Param::PipKey => "Green screen",
+            Param::PipKeySimilarity => "Key range",
+            Param::PipKeyBlend => "Key edge",
         }
     }
 
@@ -709,13 +861,28 @@ impl Param {
             | Param::TextLength
             | Param::PipStart
             | Param::PipLength => (0.0, 60.0, 0.1),
+            Param::Hold => (0.5, 30.0, 0.5),
+            Param::Reverse => (0.0, 1.0, 1.0),
+            Param::Stabilise => (0.0, 2.0, 1.0),
+            Param::Look => (0.0, f64::from(LOOK_LUT), 1.0),
+            Param::LookStrength => (0.0, 1.0, 0.05),
+            Param::Zoom => (1.0, 8.0, 0.05),
+            Param::PosX | Param::PosY => (0.0, 100.0, 1.0),
+            Param::Opacity => (0.0, 1.0, 0.05),
+            Param::Easing => (0.0, 4.0, 1.0),
+            Param::Frame => (0.0, 3.0, 1.0),
+            Param::AutoZoom => (0.0, 3.0, 1.0),
+            Param::PipKey => (0.0, 3.0, 1.0),
+            Param::PipKeySimilarity => (0.01, 0.5, 0.01),
+            Param::PipKeyBlend => (0.0, 0.5, 0.01),
             Param::Title
             | Param::Font
             | Param::ZoomArea
             | Param::HideArea
             | Param::Pip
             | Param::PlaceText
-            | Param::PlacePip => (0.0, 0.0, 0.0),
+            | Param::PlacePip
+            | Param::LutFile => (0.0, 0.0, 0.0),
         }
     }
 
@@ -747,7 +914,27 @@ impl Param {
                 | Param::PipShadow
                 | Param::PipEffect
                 | Param::PlacePip
+                | Param::Reverse
+                | Param::Stabilise
+                | Param::Look
+                | Param::LutFile
+                | Param::Easing
+                | Param::Frame
+                | Param::AutoZoom
+                | Param::PipKey
         )
+    }
+
+    /// A keyframed setting: its property.
+    fn prop(self) -> Option<Prop> {
+        match self {
+            Param::Zoom => Some(Prop::Zoom),
+            Param::PosX => Some(Prop::X),
+            Param::PosY => Some(Prop::Y),
+            Param::Opacity => Some(Prop::Opacity),
+            Param::Volume => Some(Prop::Volume),
+            _ => None,
+        }
     }
 
     /// A row that opens a dialog instead of stepping a value.
@@ -760,6 +947,7 @@ impl Param {
                 | Param::HideArea
                 | Param::PlaceText
                 | Param::PlacePip
+                | Param::LutFile
         )
     }
 
@@ -782,7 +970,14 @@ impl Param {
         let e = &c.effects;
         match self {
             Param::Speed => c.speed,
-            Param::Volume => c.volume,
+            Param::Volume => {
+                let at = key_at();
+                if at.is_nan() {
+                    c.volume
+                } else {
+                    c.value_at(Prop::Volume, at)
+                }
+            }
             Param::Mute => f64::from(u8::from(c.mute)),
             Param::FadeIn => c.fade_in,
             Param::FadeOut => c.fade_out,
@@ -830,6 +1025,38 @@ impl Param {
             Param::PipEffect => f64::from(c.pip.effect),
             Param::PipStart => c.pip.start,
             Param::PipLength => c.pip.length,
+            Param::Hold => c.hold,
+            Param::Reverse => f64::from(u8::from(c.reverse)),
+            Param::Stabilise => f64::from(c.stabilise),
+            Param::Look => f64::from(e.look),
+            Param::LookStrength => e.look_strength,
+            Param::Zoom | Param::PosX | Param::PosY | Param::Opacity => {
+                let prop = self.prop().expect("a keyframed setting");
+                let at = key_at();
+                if at.is_nan() {
+                    c.fixed(prop)
+                } else {
+                    c.value_at(prop, at)
+                }
+            }
+            Param::Easing => f64::from(ease_at(c, key_at())),
+            Param::Frame => f64::from(c.frame),
+            Param::AutoZoom => {
+                if c.motion.zoom_keys.is_empty() {
+                    0.0
+                } else {
+                    let top = c.motion.zoom_keys.iter().map(|k| k.v).fold(1.0, f64::max);
+                    super::autozoom::LEVELS
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| (a.1 - top).abs().total_cmp(&(b.1 - top).abs()))
+                        .map(|(i, _)| i as f64 + 1.0)
+                        .unwrap_or(2.0)
+                }
+            }
+            Param::PipKey => f64::from(c.pip.key),
+            Param::PipKeySimilarity => c.pip.key_similarity,
+            Param::PipKeyBlend => c.pip.key_blend,
             _ => 0.0,
         }
     }
@@ -837,10 +1064,18 @@ impl Param {
     fn set(self, c: &mut Clip, v: f64) {
         let (lo, hi, _) = self.limits(c);
         let v = v.clamp(lo, hi);
+        if let Some(prop) = self.prop() {
+            let at = key_at();
+            if c.motion.keys(prop).is_empty() {
+                c.set_value(prop, 0.0, v);
+            } else if !at.is_nan() {
+                c.set_value(prop, at, v);
+            }
+            return;
+        }
         let e = &mut c.effects;
         match self {
             Param::Speed => c.speed = v,
-            Param::Volume => c.volume = v,
             Param::Mute => c.mute = v >= 0.5,
             Param::FadeIn => c.fade_in = v,
             Param::FadeOut => c.fade_out = v,
@@ -910,6 +1145,16 @@ impl Param {
             Param::PipEffect => c.pip.effect = v.round() as u8,
             Param::PipStart => c.pip.start = v,
             Param::PipLength => c.pip.length = v,
+            Param::Hold => c.hold = v,
+            Param::Reverse => c.reverse = v >= 0.5,
+            Param::Stabilise => c.stabilise = v.round() as u8,
+            Param::Look => e.look = v.round() as u8,
+            Param::LookStrength => e.look_strength = v,
+            Param::Easing => set_ease_at(c, key_at(), v.round() as u8),
+            Param::Frame => c.frame = v.round() as u8,
+            Param::PipKey => c.pip.key = v.round() as u8,
+            Param::PipKeySimilarity => c.pip.key_similarity = v,
+            Param::PipKeyBlend => c.pip.key_blend = v,
             _ => {}
         }
     }
@@ -1022,6 +1267,34 @@ impl Param {
             Param::PipEffect => PIP_EFFECTS[c.pip.effect.min(2) as usize].into(),
             Param::TitleSize => format!("{v:.0} %"),
             Param::TextFade => seconds(v, "None"),
+            Param::Hold => format!("{v:.1} s"),
+            Param::Reverse => if c.reverse { "Backwards" } else { "Forwards" }.into(),
+            Param::Stabilise => ["Off", "Light", "Strong"][(c.stabilise as usize).min(2)].into(),
+            Param::Look => LOOKS[(e.look as usize).min(LOOKS.len() - 1)].into(),
+            Param::LookStrength | Param::Opacity => format!("{:.0} %", v * 100.0),
+            Param::LutFile => match &e.lut {
+                Some(p) if p.is_file() => p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                Some(p) => format!(
+                    "Missing: {} (Enter)",
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                None => "None (Enter to choose)".into(),
+            },
+            Param::Zoom => format!("{v:.2}×"),
+            Param::PosX | Param::PosY => format!("{v:.0} %"),
+            Param::Easing => EASES[(v as usize).min(EASES.len() - 1)].into(),
+            Param::Frame => FRAMES[(c.frame as usize).min(FRAMES.len() - 1)].into(),
+            Param::AutoZoom => match v as usize {
+                0 => "Off (←→ zooms to the clicks)".into(),
+                k => format!("{:.1}× to the clicks", super::autozoom::LEVELS[k - 1]),
+            },
+            Param::PipKey => super::project::KEYS[(c.pip.key as usize).min(3)].into(),
+            Param::PipKeySimilarity | Param::PipKeyBlend => format!("{:.0} %", v * 100.0),
             _ => String::new(),
         }
     }
@@ -1169,6 +1442,7 @@ struct AreaPicker {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FilmRow {
+    Shape,
     Loudness,
     Duck,
     Logo,
@@ -1249,6 +1523,8 @@ struct State {
     caption_progress: Option<(f64, String)>,
     /// The voice treatment mpv plays with now (255: not set yet).
     live_voice: u8,
+    /// The clip a .cube file is being chosen for.
+    lut_target: Option<usize>,
 }
 
 struct Painter {
@@ -1508,6 +1784,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
         caption_task: None,
         caption_progress: None,
         live_voice: 255,
+        lut_target: None,
     };
     for f in files {
         if probe::is_project(&f) {
@@ -2342,6 +2619,22 @@ impl State {
         }
         let dir = b.dir.clone();
         self.overlay = Overlay::None;
+        if purpose == Purpose::Lut {
+            let path = entry.path.clone();
+            if let Some(i) = self
+                .lut_target
+                .take()
+                .filter(|i| *i < self.project.clips.len())
+            {
+                self.change(|p| {
+                    let e = &mut p.clips[i].effects;
+                    e.look = LOOK_LUT;
+                    e.lut = Some(path);
+                });
+                self.say("Colour look from the LUT: P shows it.");
+            }
+            return;
+        }
         if purpose == Purpose::Logo {
             let path = entry.path.clone();
             self.change(|p| {
@@ -2353,7 +2646,7 @@ impl State {
                 }
                 p.logo = Some(logo);
             });
-            self.overlay = Overlay::Film { row: 2 };
+            self.overlay = Overlay::Film { row: 3 };
             self.say("Logo added over the whole film. P shows it rendered.");
             return;
         }
@@ -2649,6 +2942,50 @@ impl State {
             self.cycle_pip(i, delta);
             return;
         }
+        self.sync_key_at();
+        match param {
+            Param::AutoZoom => {
+                let now = param.get(&self.project.clips[i]) as i64;
+                let next = (now + if delta < 0.0 { -1 } else { 1 }).rem_euclid(4) as usize;
+                self.auto_zoom(i, next);
+                return;
+            }
+            Param::Reverse
+                if !self.project.clips[i].reverse
+                    && self.project.clips[i].end - self.project.clips[i].start
+                        > super::project::REVERSE_MAX =>
+            {
+                self.warn(format!(
+                    "A clip up to {:.0} s can play backwards: split it first (S).",
+                    super::project::REVERSE_MAX
+                ));
+                return;
+            }
+            Param::PipKey => {
+                let now = self.project.clips[i].pip.key as i64;
+                let next = (now + if delta < 0.0 { -1 } else { 1 }).rem_euclid(4) as u8;
+                let colour = if next == 3 {
+                    match self.pick_key_colour(i) {
+                        Some(c) => c,
+                        None => {
+                            self.warn("Could not read the picture's edges: choose green or blue.");
+                            return;
+                        }
+                    }
+                } else {
+                    self.project.clips[i].pip.key_colour
+                };
+                self.change(|p| {
+                    p.clips[i].pip.key = next;
+                    p.clips[i].pip.key_colour = colour;
+                });
+                if next > 0 {
+                    self.say("Green screen: P renders the keyed picture.");
+                }
+                return;
+            }
+            _ => {}
+        }
         let (lo, hi, step) = param.limits(&self.project.clips[i]);
         let all = self.also(i, param);
         self.change(|p| {
@@ -2751,6 +3088,10 @@ impl State {
             Param::Font => self.open_fonts(i),
             Param::ZoomArea => self.open_area(i, true),
             Param::HideArea => self.open_area(i, false),
+            Param::LutFile => {
+                self.lut_target = Some(i);
+                self.browse(Purpose::Lut);
+            }
             _ => {}
         }
     }
@@ -2763,7 +3104,12 @@ impl State {
             return;
         }
         let Some(i) = self.target() else { return };
+        self.sync_key_at();
         if let Some(param) = self.params().get(row).copied() {
+            if param == Param::AutoZoom {
+                self.auto_zoom(i, value.round() as usize);
+                return;
+            }
             let all = self.also(i, param);
             self.change(|p| {
                 param.set(&mut p.clips[i], value);
@@ -2776,7 +3122,18 @@ impl State {
 
     /// The other chosen clips a setting applies to as well.
     fn also(&self, i: usize, param: Param) -> Vec<usize> {
-        if param.opens() || matches!(param, Param::Pip | Param::Title) {
+        if param.opens()
+            || param.prop().is_some()
+            || matches!(
+                param,
+                Param::Pip
+                    | Param::Title
+                    | Param::Easing
+                    | Param::AutoZoom
+                    | Param::Hold
+                    | Param::PipKey
+            )
+        {
             return Vec::new();
         }
         self.selection()
@@ -2787,6 +3144,198 @@ impl State {
                 clip_params(c, &self.project.media[c.media]).contains(&param)
             })
             .collect()
+    }
+
+    /// The source second of the playhead in the clip the panel shows, for
+    /// keyframed settings.
+    fn playhead_source(&self, i: usize) -> f64 {
+        let starts = self.project.starts();
+        let c = &self.project.clips[i];
+        let local = (self.playhead - starts[i]).clamp(0.0, c.length());
+        c.source_at(local)
+    }
+
+    fn sync_key_at(&self) {
+        set_key_at(match self.target() {
+            Some(i) => self.playhead_source(i),
+            None => f64::NAN,
+        });
+    }
+
+    /// A: keyframes at the playhead for the setting the panel points at
+    /// (when it can have them), else for every animated setting, else for
+    /// zoom and position.
+    fn add_keys(&mut self) {
+        let Some(i) = self.target() else { return };
+        let c = &self.project.clips[i];
+        let m = &self.project.media[c.media];
+        if !m.has_video || m.is_card() {
+            self.warn("Keyframes animate a picture: choose a video clip.");
+            return;
+        }
+        let at = self.playhead_source(i);
+        let row = self.params().get(self.param_row).copied();
+        let props: Vec<Prop> = match row.and_then(Param::prop) {
+            Some(p) if self.focus == Focus::Inspector => vec![p],
+            _ => {
+                let animated: Vec<Prop> = Prop::ALL
+                    .iter()
+                    .copied()
+                    .filter(|p| !c.motion.keys(*p).is_empty())
+                    .collect();
+                if animated.is_empty() {
+                    vec![Prop::Zoom, Prop::X, Prop::Y]
+                } else {
+                    animated
+                }
+            }
+        };
+        let names: Vec<&str> = props.iter().map(|p| p.label()).collect();
+        self.change(|p| {
+            for prop in &props {
+                p.clips[i].add_key(*prop, at);
+            }
+        });
+        self.say(format!(
+            "Keyframe: {} at the playhead. Change the value here, move on and change it again.",
+            names.join(", ")
+        ));
+    }
+
+    /// Shift+A: remove the keyframes at the playhead.
+    fn remove_keys(&mut self) {
+        let Some(i) = self.target() else { return };
+        let at = self.playhead_source(i);
+        let mut gone = false;
+        self.change(|p| gone = p.clips[i].remove_keys_at(at));
+        if gone {
+            self.say("Keyframe removed");
+        } else {
+            self.warn("No keyframe at the playhead: , and . go to the keyframes.");
+        }
+    }
+
+    /// , and . : the previous or next keyframe of the film.
+    fn jump_key(&mut self, next: bool) {
+        let starts = self.project.starts();
+        let mut times: Vec<f64> = Vec::new();
+        for (i, c) in self.project.clips.iter().enumerate() {
+            for at in c.key_times() {
+                let local = c.local_of(at);
+                if (-1e-6..=c.length() + 1e-6).contains(&local) {
+                    times.push(starts[i] + local);
+                }
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let here = self.playhead;
+        let to = if next {
+            times.into_iter().find(|t| *t > here + 0.01)
+        } else {
+            times.into_iter().rev().find(|t| *t < here - 0.01)
+        };
+        match to {
+            Some(t) => {
+                self.play(false);
+                self.seek(t);
+            }
+            None => self.say("No more keyframes that way"),
+        }
+    }
+
+    /// H: a freeze frame of the frame at the playhead, held 2 s.
+    fn freeze_frame(&mut self) {
+        let Some((i, local)) = self.project.locate(self.playhead) else {
+            return;
+        };
+        let c = self.project.clips[i].clone();
+        let m = &self.project.media[c.media];
+        if !m.has_video || m.still || m.is_card() {
+            self.warn("A freeze frame holds a frame of a video clip.");
+            return;
+        }
+        let at = c.source_at(local).min((m.duration - 0.1).max(0.0));
+        let mut frozen = Clip::freeze(c.media, at, 2.0);
+        frozen.effects = c.effects.clone();
+        frozen.effects.text.clear();
+        frozen.frame = c.frame;
+        frozen.motion.zoom = c.value_at(Prop::Zoom, at);
+        frozen.motion.x = c.value_at(Prop::X, at);
+        frozen.motion.y = c.value_at(Prop::Y, at);
+        frozen.pip.mode = 1;
+        let mut index = i;
+        let playhead = self.playhead;
+        self.change(|p| {
+            index = match p.split(playhead) {
+                Some(right) => right,
+                None if local < 0.05 => i,
+                None => i + 1,
+            };
+            p.clips.insert(index, frozen);
+        });
+        self.selected = Some(index);
+        self.picked.clear();
+        self.say("Freeze frame: 2 s (Holds in the panel changes it)");
+    }
+
+    /// Zoom to the clicks of the recording behind clip `i`: level 0 is off,
+    /// else `autozoom::LEVELS[level - 1]`, on every clip of that recording.
+    fn auto_zoom(&mut self, i: usize, level: usize) {
+        let m = self.project.clips[i].media;
+        let path = self.project.media[m].path.clone();
+        if level == 0 {
+            self.change(|p| {
+                for c in p.clips.iter_mut().filter(|c| c.media == m) {
+                    c.motion.zoom_keys.clear();
+                    c.motion.x_keys.clear();
+                    c.motion.y_keys.clear();
+                    c.motion.zoom = 1.0;
+                }
+            });
+            self.say("Auto zoom off");
+            return;
+        }
+        let level = super::autozoom::LEVELS[(level - 1).min(2)];
+        match super::autozoom::load(&path) {
+            Ok(input) => {
+                let mut n = 0;
+                self.change(|p| n = super::autozoom::apply(p, m, &input, level));
+                if n == 0 {
+                    self.warn("The recording has no clicks to zoom to.");
+                } else {
+                    self.say(format!(
+                        "{n} zoom{} to the clicks at {level:.1}×: P shows them, the keyframes can be changed",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+            Err(e) => self.warn(e),
+        }
+    }
+
+    /// The colour at the edges of a clip's picture-in-picture source: what a
+    /// green screen behind someone is.
+    fn pick_key_colour(&self, i: usize) -> Option<u32> {
+        let c = &self.project.clips[i];
+        let src = export::pip_source(&self.project, c)?;
+        let (path, stream, at) = match src {
+            export::PipSource::Camera { stream, .. } => {
+                (self.project.media[c.media].path.clone(), stream, c.start)
+            }
+            export::PipSource::File { media } => (self.project.media[media].path.clone(), 0, 0.0),
+        };
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-ss"])
+            .arg(format!("{at:.3}"))
+            .arg("-i")
+            .arg(&path)
+            .args(["-map", &format!("0:v:{stream}"), "-frames:v", "1"])
+            .args(["-vf", "scale=32:18,format=rgb24", "-f", "rawvideo", "-"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        key_colour_of(&out.stdout, 32, 18)
     }
 
     fn edit_title(&mut self, i: usize) {
@@ -2901,7 +3450,10 @@ impl State {
         } else {
             clip.source_at(local)
         };
-        let chain = format!("{},scale={dw}:{dh}", export::frame_chain(clip, w, h));
+        let chain = format!(
+            "{},scale={dw}:{dh}",
+            export::frame_chain(&self.project, clip, w, h)
+        );
         let out = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-ss"])
             .arg(format!("{source:.3}"))
@@ -3270,7 +3822,12 @@ impl State {
     // ── Film settings, pauses and captions ──────────────────────────────
 
     fn film_rows(&self) -> Vec<FilmRow> {
-        let mut rows = vec![FilmRow::Loudness, FilmRow::Duck, FilmRow::Logo];
+        let mut rows = vec![
+            FilmRow::Shape,
+            FilmRow::Loudness,
+            FilmRow::Duck,
+            FilmRow::Logo,
+        ];
         if self.project.logo.is_some() {
             rows.extend([FilmRow::LogoCorner, FilmRow::LogoSize, FilmRow::LogoOpacity]);
         }
@@ -3289,6 +3846,14 @@ impl State {
                 .unwrap_or(0)
         };
         match row {
+            FilmRow::Shape => (
+                "Shape",
+                super::project::ASPECTS
+                    .iter()
+                    .map(|a| a.0.to_string())
+                    .collect(),
+                p.aspect as usize,
+            ),
             FilmRow::Loudness => (
                 "Loudness",
                 export::LOUDNESS
@@ -3348,6 +3913,7 @@ impl State {
 
     fn film_set(&mut self, row: FilmRow, i: usize) {
         match row {
+            FilmRow::Shape => self.set_aspect(i),
             FilmRow::Loudness => self.change(|p| p.loudness = i as u8),
             FilmRow::Duck => self.change(|p| p.duck = i as u8),
             FilmRow::Logo => {
@@ -3374,6 +3940,18 @@ impl State {
                 }
             }),
             FilmRow::CaptionSize => self.change(|p| p.caption_size = i as u8),
+        }
+    }
+
+    fn set_aspect(&mut self, i: usize) {
+        let i = i.min(super::project::ASPECTS.len() - 1);
+        self.change(|p| p.aspect = i as u8);
+        let (w, h) = self.project.frame_size();
+        if i > 0 {
+            self.say(format!(
+                "The film is {} ({w}x{h}): each clip fills it; Position X and Y place the picture, Framing changes how.",
+                super::project::ASPECTS[i].0
+            ));
         }
     }
 
@@ -4046,6 +4624,11 @@ impl State {
                     _ if sym_char(sym).map(|c| c.to_ascii_lowercase()) == Some('u') => {
                         f.captions = (f.captions + 1) % export::CAPTIONS.len();
                     }
+                    _ if sym_char(sym).map(|c| c.to_ascii_lowercase()) == Some('a') => {
+                        let n = super::project::ASPECTS.len();
+                        let next = (self.project.aspect as usize + 1) % n;
+                        self.set_aspect(next);
+                    }
                     K_F2 => {
                         let name = f.name.clone();
                         self.overlay = Overlay::TextInput {
@@ -4442,6 +5025,17 @@ impl State {
                 Some('-') => self.zoom = (self.zoom / 1.5).max(0.5),
                 Some('z') | Some('Z') => self.fitted = false,
                 Some('?') => self.overlay = Overlay::Help,
+                Some('a') => self.add_keys(),
+                Some('A') => self.remove_keys(),
+                Some(',') => self.jump_key(false),
+                Some('.') => self.jump_key(true),
+                Some('h') | Some('H') => self.freeze_frame(),
+                Some('g') | Some('G') => {
+                    if let Some(i) = self.target() {
+                        let level = if shift { 0 } else { 2 };
+                        self.auto_zoom(i, level);
+                    }
+                }
                 _ => {}
             },
         }
@@ -4721,6 +5315,9 @@ impl State {
                     f.limit = i;
                 }
             }
+            Some(Hit::Shape(i)) => {
+                self.set_aspect(i);
+            }
             Some(Hit::CaptionMode(i)) => {
                 if let Overlay::Export(f) = &mut self.overlay {
                     f.captions = i;
@@ -4905,17 +5502,33 @@ impl State {
                 let before = self.project.clone();
                 self.history.record(&before);
                 match edge {
+                    // A freeze frame's edges change how long it holds;
+                    // a backwards clip's film start is its source end.
                     Edge::Left => {
+                        let c = &self.project.clips[i];
                         self.drag = Some(Drag::TrimLeft {
                             i,
-                            start0: self.project.clips[i].start,
+                            start0: if c.is_freeze() {
+                                c.hold
+                            } else if c.reverse {
+                                c.end
+                            } else {
+                                c.start
+                            },
                             x0: x,
                         })
                     }
                     Edge::Right => {
+                        let c = &self.project.clips[i];
                         self.drag = Some(Drag::TrimRight {
                             i,
-                            end0: self.project.clips[i].end,
+                            end0: if c.is_freeze() {
+                                c.hold
+                            } else if c.reverse {
+                                c.start
+                            } else {
+                                c.end
+                            },
                             x0: x,
                         })
                     }
@@ -5218,7 +5831,19 @@ impl State {
                     return;
                 }
                 let c = &self.project.clips[i];
+                if c.is_freeze() {
+                    let dt = f64::from(x - x0) / self.zoom;
+                    self.project.clips[i].hold = (start0 - dt).clamp(0.2, 600.0);
+                    return;
+                }
                 let dt = f64::from(x - x0) / self.zoom * c.speed;
+                if c.reverse {
+                    let limit = self.project.media[c.media].duration;
+                    let end = (start0 - dt).clamp(c.start + 0.1, limit);
+                    self.project.clips[i].end = end;
+                    self.preview_source(i, end - self.frame());
+                    return;
+                }
                 let start = (start0 + dt).clamp(0.0, c.end - 0.1);
                 self.project.clips[i].start = start;
                 self.preview_source(i, start);
@@ -5228,6 +5853,18 @@ impl State {
                     return;
                 }
                 let c = &self.project.clips[i];
+                if c.is_freeze() {
+                    let dt = f64::from(x - x0) / self.zoom;
+                    self.project.clips[i].hold = (end0 + dt).clamp(0.2, 600.0);
+                    return;
+                }
+                if c.reverse {
+                    let dt = f64::from(x - x0) / self.zoom * c.speed;
+                    let start = (end0 - dt).clamp(0.0, c.end - 0.1);
+                    self.project.clips[i].start = start;
+                    self.preview_source(i, start);
+                    return;
+                }
                 let media = &self.project.media[c.media];
                 let limit = if media.still { 3600.0 } else { media.duration };
                 let dt = f64::from(x - x0) / self.zoom * c.speed;
@@ -5724,19 +6361,42 @@ fn draw_bin(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
         } else if m.still {
             "Picture".to_string()
         } else if m.has_video {
-            format!("{}×{} · {}", m.width, m.height, clock(m.duration))
+            match st.cache.progress.get(&m.path) {
+                Some(f) if *f < 0.0 => format!(
+                    "{}×{} · {} · no editing copy",
+                    m.width,
+                    m.height,
+                    clock(m.duration)
+                ),
+                Some(f) => format!("Editing copy {:.0} % · plays smoothly after", f * 100.0),
+                None if super::media::wants_small(m) => format!(
+                    "{}×{} · {} · editing copy",
+                    m.width,
+                    m.height,
+                    clock(m.duration)
+                ),
+                None => format!("{}×{} · {}", m.width, m.height, clock(m.duration)),
+            }
         } else {
             format!("Sound · {}", clock(m.duration))
         };
+        let making = st.cache.progress.get(&m.path).is_some_and(|f| *f >= 0.0);
         p.tx.fit(
             &mut p.cv,
             nx,
             y + s * 3 / 2,
             &kind,
             t.size * 75 / 100,
-            t.muted,
+            if making { t.accent } else { t.muted },
             avail,
         );
+        if making {
+            let f = st.cache.progress.get(&m.path).copied().unwrap_or(0.0);
+            let bw = avail.max(4);
+            let by = y + s * 3 / 2 + t.size as i32 + 2;
+            p.cv.fill(nx, by, bw, 2, t.raised);
+            p.cv.fill(nx, by, (bw as f32 * f) as i32, 2, t.accent);
+        }
         p.hits.push((Rect::new(r.x, y, r.w, row_h), Hit::Bin(i)));
         y += row_h;
     }
@@ -5867,6 +6527,8 @@ fn draw_inspector(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     let mut y = top - st.inspector_scroll;
     let mut group = "";
     let params = st.params();
+    st.sync_key_at();
+    let here = key_at();
     for (row, param) in params.iter().enumerate() {
         if param.group() != group {
             group = param.group();
@@ -5886,6 +6548,19 @@ fn draw_inspector(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
         } else {
             None
         };
+        // A keyframed setting: a filled diamond on a key, an open one
+        // between keys.
+        let label = match param.prop() {
+            Some(prop) if !c.motion.keys(prop).is_empty() => {
+                let on = c
+                    .motion
+                    .keys(prop)
+                    .iter()
+                    .any(|k| (k.at - here).abs() < 0.05 * c.speed.max(0.01));
+                format!("{} {}", param.label(), if on { "◆" } else { "◇" })
+            }
+            _ => param.label().to_string(),
+        };
         param_row(
             p,
             t,
@@ -5893,7 +6568,7 @@ fn draw_inspector(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             s,
             y,
             row,
-            param.label(),
+            &label,
             &if *param == Param::Pip {
                 pip_label(&st.project, c)
             } else {
@@ -5909,6 +6584,10 @@ fn draw_inspector(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     y += s / 2;
     let hint = if params.get(st.param_row).is_some_and(|p| p.is_time()) && focused {
         "Enter takes the time from the playhead."
+    } else if c.motion.any_keys() {
+        "A adds a keyframe, Shift+A removes it; , and . go to them."
+    } else if focused && params.get(st.param_row).is_some_and(|p| p.prop().is_some()) {
+        "A animates it: a keyframe at the playhead."
     } else if c.effects.text.trim().is_empty() {
         "T writes a title; Ctrl+T adds a title card."
     } else {
@@ -6386,8 +7065,16 @@ fn draw_timeline(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
         if m.is_card() && !c.effects.text.is_empty() {
             label = format!("“{}”", c.effects.text.replace('\n', " "));
         }
-        if (c.speed - 1.0).abs() > 1e-6 {
+        if (c.speed - 1.0).abs() > 1e-6 && !c.is_freeze() {
             label = format!("{:.2}× {label}", c.speed);
+        }
+        if c.is_freeze() {
+            label = format!("Freeze · {label}");
+        } else if c.reverse {
+            label = format!("Backwards · {label}");
+        }
+        if c.stabilise > 0 && !c.is_freeze() {
+            label = format!("Steady · {label}");
         }
         if !c.effects.is_default() {
             label = format!("✦ {label}");
@@ -6426,6 +7113,24 @@ fn draw_timeline(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             let fw = (c.fade_out * st.zoom) as i32;
             p.cv.blend(x1 - fw, vy, fw, vh, 0x000000, 90);
         }
+        // Keyframes: diamonds along the bottom of the picture.
+        let r_d = (s / 3).max(3);
+        for at in c.key_times() {
+            let local = c.local_of(at);
+            if !(-1e-6..=c.length() + 1e-6).contains(&local) {
+                continue;
+            }
+            let kx = st.time_x(l, starts[i] + local);
+            let ky = vy + vh - r_d - 3;
+            for dy in -r_d..=r_d {
+                let half = r_d - dy.abs();
+                p.cv.fill(kx - half - 1, ky + dy, half * 2 + 3, 1, 0x000000);
+            }
+            for dy in -(r_d - 1)..r_d {
+                let half = r_d - 1 - dy.abs();
+                p.cv.fill(kx - half, ky + dy, half * 2 + 1, 1, t.warning);
+            }
+        }
         p.hits
             .push((Rect::new(x0, lv.y, w, lv.h), Hit::Clip(i, Edge::Body)));
         let edge = (s / 2).min(w / 4).max(3);
@@ -6451,7 +7156,7 @@ fn draw_timeline(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             if sel { t.selected } else { t.raised },
         );
         let mut volume_hit = None;
-        if m.has_audio && !m.still {
+        if m.has_audio && !m.still && !c.is_freeze() {
             let colour = if c.mute || st.project.mute_sound {
                 t.muted
             } else {
@@ -6459,6 +7164,7 @@ fn draw_timeline(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             };
             if let Some(peaks) = st.cache.peaks.get(&m.path) {
                 let (from, speed, start, dur) = (sa - starts[i], c.speed, c.start, m.duration);
+                let (back, end) = (c.reverse, c.end);
                 draw_wave(
                     p,
                     st,
@@ -6468,13 +7174,30 @@ fn draw_timeline(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
                     ay,
                     ah,
                     colour,
-                    |local| (start + (local + from) * speed).clamp(0.0, dur),
+                    |local| {
+                        if back {
+                            (end - (local + from) * speed).clamp(0.0, dur)
+                        } else {
+                            (start + (local + from) * speed).clamp(0.0, dur)
+                        }
+                    },
                     c.volume,
                     l,
                 );
             }
             if c.mute {
                 p.tx.draw(&mut p.cv, ax0 + s / 3, ay + 2, "muted", small, t.foreground);
+            } else if !c.motion.volume_keys.is_empty() {
+                // The volume follows its keyframes: the curve.
+                let curve = c.curve(Prop::Volume);
+                let mut x = ax0.max(lv.x);
+                while x < ax1.min(lv.x + lv.w) {
+                    let local = f64::from(x - st.time_x(l, starts[i])) / st.zoom;
+                    let v = super::keys::value(&curve, local, c.volume);
+                    let vy = ay + ah - ((v.min(2.0) / 2.0) * f64::from(ah - 4)) as i32 - 2;
+                    p.cv.fill(x, vy, 2, 2, t.warning);
+                    x += 2;
+                }
             } else {
                 // The volume line: 100 % at the middle, 200 % at the top.
                 let vy = ay + ah - ((c.volume.min(2.0) / 2.0) * f64::from(ah - 4)) as i32 - 2;
@@ -7014,7 +7737,7 @@ fn draw_export(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
     let Overlay::Export(f) = &st.overlay else {
         return;
     };
-    let r = dialog(p, l, t, s, s * 48, s * 42, "Export");
+    let r = dialog(p, l, t, s, s * 48, s * 46, "Export");
     let small = t.size * 85 / 100;
     let mut y = r.y + s * 3;
     p.tx.draw(&mut p.cv, r.x + s, y, "FORMAT", small, t.muted);
@@ -7118,6 +7841,19 @@ fn draw_export(p: &mut Painter, st: &State, l: &Layout, t: &Theme, s: i32) {
             .map(|m| export::limit_label(*m))
             .collect();
         chips(p, y, &labels, f.limit, Hit::Limit);
+        y += s * 5 / 2;
+    }
+    if format.has_video() {
+        p.tx.draw(&mut p.cv, r.x + s, y, "SHAPE  (A)", small, t.muted);
+        y += s * 3 / 2;
+        let labels: Vec<String> = super::project::ASPECTS
+            .iter()
+            .map(|a| match a.1 {
+                0 => "As the clips".to_string(),
+                _ => format!("{}:{}", a.1, a.2),
+            })
+            .collect();
+        chips(p, y, &labels, st.project.aspect as usize, Hit::Shape);
         y += s * 5 / 2;
     }
     if st.project.caption_count() > 0 {
@@ -8001,6 +8737,13 @@ const KEYS: &[(&str, &str)] = &[
     ("T", "Title text over the clip (| for a new line)"),
     ("Ctrl+T", "Title card: text on a colour"),
     ("E", "Place the title and the camera on the picture"),
+    (
+        "A  Shift+A",
+        "Keyframe at the playhead (zoom, position, opacity, volume); remove",
+    ),
+    (",  .", "Previous or next keyframe"),
+    ("H", "Freeze frame: hold the frame at the playhead"),
+    ("G  Shift+G", "Zoom to the clicks of a recording; off"),
     ("P", "Preview with titles, effects and transitions"),
     ("R  N", "Loop the film or the marked part; snapping"),
     ("F  F11", "Full screen picture (Esc comes back)"),
