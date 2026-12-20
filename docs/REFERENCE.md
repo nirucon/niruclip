@@ -669,13 +669,79 @@ form one zoom: it starts gliding in 0.15 s before the first click and takes
 and glides out 1.5 s after the last click. In the editor the same is G
 (1.8 times) or Auto zoom in the panel.
 
+## Video tools
+
+`niruclip tool NAME FILE... [OPTIONS]` runs one job; `niruclip tools
+[FILE...]` (or `niruclip tool` alone) opens the window. `niruclip tool --help`
+and `niruclip tool NAME --help` print the options.
+
+| Tool | Options | Without re-encoding when |
+|---|---|---|
+| `trim` | `--from T --to T [--exact]` | always, unless `--exact` (then only the edges up to the nearest keyframes) |
+| `compress` | `--size N[K\|M\|G] \| --quality high\|medium\|low`, `[--height H]` | never |
+| `convert` | `--to FORMAT` (or `--to-format`): mp4, mkv, webm, mov, gif, mp3, m4a, wav, flac, opus | per stream, when it fits the container |
+| `audio` | `[--format copy\|m4a\|mp3\|wav\|flac\|opus]` | `copy` (the default) |
+| `rotate` | `--by 90\|180\|270\|auto`, `[--flip h\|v]`, `[--bake]` | without `--bake` and `auto` |
+| `gif` | `[--width 480] [--fps 15]` | never |
+| `merge` | `FILE FILE [FILE...]` | the files share codecs, size, rate and sound layout |
+| `speed` | `--factor 0.25..4`, `[--mute]` | never |
+
+Common options: `-o`/`--output PATH` (a folder, or a file name that does not
+exist yet), `--from T` and `--to T` (seconds or `[hh:]mm:ss[.ms]`, for trim,
+compress, convert, audio, gif and speed), `--json` (progress as
+`{"progress":F,"stage":S}` lines and the end as
+`{"done":true,"output":P,"note":N}` or `{"error":E}`),
+`--notify` (a desktop notification at the end) and `--progress-file FILE`
+(the job's state as one JSON object, rewritten atomically: `pid`, `tool`,
+`title`, `inputs`, `output`, `fraction`, `stage`, `state` = running, done,
+failed or cancelled, `message`, `started`, `updated`).
+
+Details:
+
+- **Names**: the result goes next to the first source (or the Videos folder
+  when that folder cannot be written) as `NAME-trim`, `-NNMB`, `-high`,
+  `-medium`, `-small`, `-converted`, `-rotated`, `-merged` or `-2x` with the
+  new extension. A name in use gets `-2`, `-3`, ... The source is never a
+  target. The job writes `.NAME.PID.part` and links it into place only when
+  complete, so an existing file is never replaced, even in a race.
+- **Trim**: the lossless cut starts at the keyframe at or before `--from`
+  and the note says where the result really starts. `--exact` encodes the
+  head (from the cut to the next keyframe) and the tail (from the last
+  keyframe before `--to`) with libx264 in the source's pixel format and
+  profile, copies the middle, joins the pieces and re-encodes only the
+  sound. The result is checked (frame count within 2.5 frames, a clean
+  decode); if the check fails or the codec is not H.264, the whole part is
+  re-encoded.
+- **Compress to a size**: 6 % is kept for the container, the sound gets 64
+  to 128 kbit/s, two libx264 passes follow and a result over the size is
+  encoded once more (up to three times) a little smaller. When the bits per
+  pixel get too few, the picture is scaled down (1080p, 720p, 540p, 480p,
+  360p). A part that already fits gets 80 % of the source's own rate.
+- **Rotate**: lossless sets the display matrix (`-display_rotation` on
+  ffmpeg 6 and newer, the `rotate` tag on older ffmpeg) and checks that it
+  stuck; a flip needs ffmpeg 6 or `--bake`. Baking clears the stored turn.
+  Matroska and WebM keep no turn, so those become MP4 when the codecs fit.
+- **Merge**: a mismatch is named in the note (for example `other.mp4 is
+  640×480`); the re-encode scales and pads to the first file's size and
+  rate, and adds silence for a file without sound.
+- **Cancel**: SIGINT, SIGTERM and SIGHUP stop ffmpeg, remove the `.part`
+  file and exit 1 with the state `cancelled`.
+
+The window keeps its jobs' progress files in
+`$XDG_RUNTIME_DIR/niruclip-tools/` and lists them, also those of an earlier
+window; finished jobs are forgotten after a day. Each job is a `niruclip
+tool ... --notify --progress-file F` process in a session of its own, so it
+continues when the window closes. The window's class is `niruclip-tools`.
+`NIRUCLIP_TOOL_DEBUG=1` prints every ffmpeg command line.
+
 ## Exit codes
 
 - `0`: recording saved, countdown cancelled by an explicit stop, or a
   profile/status operation succeeded.
 - `1`: capture failed, a controlled stop left only an interrupted partial, or no
   active session was available to stop.
-- Usage problems are reported on stderr with a non-zero status.
+- Usage problems are reported on stderr with a non-zero status
+  (`niruclip tool`: 2).
 
 ## Environment overrides
 

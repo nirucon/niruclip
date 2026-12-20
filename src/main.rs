@@ -6,6 +6,7 @@ mod mic;
 mod replay;
 mod segment;
 mod sound;
+mod tools;
 mod window;
 
 use serde::{Deserialize, Serialize};
@@ -3252,7 +3253,10 @@ Usage: niruclip --full|--region|--window|--window-id ID|--webcam-only|--audio-on
        niruclip --export mp4|gif [--input FILE] [--from S] [--to S] | --share [--input FILE]\n\
        niruclip --annotate [on|off]     draw on the screen (Super+Alt+A while recording)\n\
        niruclip --replay start|save|stop|toggle|status   keep the last N seconds\n\
-       niruclip edit [FILE...]          the video editor (see niruclip edit --help)\n\n\
+       niruclip edit [FILE...]          the video editor (see niruclip edit --help)\n\
+       niruclip tools [FILE...]         quick video tools in a window\n\
+       niruclip tool trim|compress|convert|audio|rotate|gif|merge|speed FILE ...\n\
+                                        the same tools on the command line\n\n\
 Options:\n\
   --audio none|mic|desktop|both\n\
   --audio-only                      sound only (a podcast), saved as .mka\n\
@@ -6975,6 +6979,12 @@ fn main() {
     let result = (|| -> Result<(), String> {
         if argv.first().map(String::as_str) == Some("edit") {
             return edit::run(&argv[1..]);
+        }
+        if argv.first().map(String::as_str) == Some("tool") {
+            std::process::exit(tools::cli(&argv[1..]));
+        }
+        if argv.first().map(String::as_str) == Some("tools") {
+            return tools::window(&argv[1..]);
         }
         if argv.iter().any(|arg| arg == "--version") {
             println!("NIRUCLIP {VERSION}");

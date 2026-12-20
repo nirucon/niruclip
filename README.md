@@ -72,6 +72,10 @@ sources are never changed. See [Editing](#editing).
   sent anywhere.
 - `--export mp4|gif` (with `--from`/`--to` trimming) and `--share` through
   NIRU Share.
+- Video tools (`niruclip tool`, and a small window with `niruclip tools`):
+  trim (lossless or to the frame), compress to a size or a quality, convert,
+  take out the sound, rotate or flip, make a GIF, merge and change the
+  speed, without ever overwriting a file.
 - `share`, `small` and `quality` presets that never upscale a smaller screen.
 - VAAPI hardware encoding when a probe succeeds, with automatic software
   (`libx264`) fallback.
@@ -469,6 +473,61 @@ that lists the media and what was done with it.
 **Safety**: the sources are only read. Every edit can be undone, an
 unsaved project is kept every 20 seconds and offered on the next start, and
 an export never overwrites a file (`film-2.mp4`, `film-3.mp4`).
+
+## Video tools
+
+Quick jobs on one video (or a few) without opening the editor. Each tool is
+a command, and `niruclip tools` (or the **NIRUCLIP Video Tools** menu entry,
+or *Open with* in a file manager) opens a small window that does the same.
+
+```sh
+niruclip tool trim film.mp4 --from 1:05 --to 2:30          # lossless, starts at a keyframe
+niruclip tool trim film.mp4 --from 1:05 --to 2:30 --exact  # to the frame
+niruclip tool compress film.mp4 --size 25M                 # under 25 MB (two passes)
+niruclip tool compress film.mp4 --quality medium --height 720
+niruclip tool convert film.mkv --to mp4                    # copies the streams when they fit
+niruclip tool audio film.mp4                               # the sound as it is (m4a, opus, ...)
+niruclip tool audio film.mp4 --format mp3
+niruclip tool rotate phone.mp4 --by auto                   # fix a phone video's turn for good
+niruclip tool rotate film.mp4 --by 90                      # lossless: sets the turn only
+niruclip tool gif film.mp4 --from 4 --to 9 --width 480 --fps 15
+niruclip tool merge a.mp4 b.mp4 c.mp4                      # lossless when they match
+niruclip tool speed film.mp4 --factor 2 --mute
+```
+
+| Tool | What it does |
+|---|---|
+| `trim` | Keeps a part. By default it copies, so it is instant and lossless, and starts at the keyframe at or before `--from` (it says where). `--exact` re-encodes only the frames from the cut to the next keyframe and from the last keyframe to the end, checks the result, and re-encodes the whole part when that check fails. |
+| `compress` | `--size 25M` encodes twice to land under the size and makes the picture smaller when the bits get too few; `--quality high\|medium\|low` picks a quality instead. `--height` caps the height. A part that already fits is not made bigger. |
+| `convert` | `--to mp4\|mkv\|webm\|mov\|gif\|mp3\|m4a\|wav\|flac\|opus`. Streams that fit the new container are copied, the rest are re-encoded, and it says which. |
+| `audio` | `--format copy` (the default) keeps the sound as it is in a fitting file; `m4a`, `mp3`, `wav`, `flac` or `opus` re-encode. |
+| `rotate` | `--by 90\|180\|270` sets the turn in the file without re-encoding (MP4 or MOV; other files become MP4 when the codecs allow). `--bake` re-encodes the turned picture, which every player shows right. `--by auto` bakes the turn a phone stored. `--flip h\|v` mirrors. |
+| `gif` | A GIF with its own palette: `--width` (480) and `--fps` (15). |
+| `merge` | Joins files end to end. Files with the same codecs, size and rate are joined without re-encoding; otherwise all are re-encoded to match the first. |
+| `speed` | `--factor` from 0.25 to 4. The sound keeps its pitch, or `--mute` drops it. |
+
+`--from` and `--to` take seconds or `[hh:]mm:ss[.ms]` and work with trim,
+compress, convert, audio, gif and speed. The result goes next to the source
+with a name that says what was done (`film-trim.mp4`, `film-25MB.mp4`,
+`film-2x.mp4`), or where `-o` says (a folder or a new file name). Nothing is
+overwritten: a name in use gets a number (`film-trim-2.mp4`), the source is
+never written to, and the result is written to a hidden `.part` file that is
+named only when it is complete. The progress is a line in the terminal, or
+JSON lines with `--json`; `--notify` sends a desktop notification at the
+end. Exit codes: 0 done, 1 failed or cancelled, 2 wrong usage. The tools
+work with ffmpeg 4.4 and newer; on an ffmpeg older than 6 a lossless flip is
+not possible (use `--bake`).
+
+**The window**: drop a video on it or press Ctrl+O. The preview plays with
+Space (J K L), `,` and `.` step a frame, and I and O mark the part, which can
+also be dragged on the bar under the preview. Pick a tool with 1 to 8, a
+setting with ↑ ↓ and change it with ← →; the name of the result is shown
+before you start. Enter starts the job. Jobs run as processes of their own,
+so the window can be closed while they work; their progress, Cancel and,
+when done, Play, Folder and Use (open the result in the window) are listed
+at the bottom. Ctrl+Enter plays the newest result. For a merge, drop or add
+several files and order them with Alt+↑ ↓. F1 shows every key and Esc
+closes the window.
 
 ## Configuration
 
