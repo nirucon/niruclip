@@ -267,6 +267,9 @@ niruclip edit --export VIDEO --auto-zoom [--zoom 1.5|1.8|2.5] [...]
 
 Formats: mp4 (default), mp4-small, webm, mkv, gif, mp3, wav, flac, opus.
 --limit fits the film in a size (two passes, smaller if it must be).
+--notify shows a notification when the export is saved or fails
+(NIRUCLIP_NOTIFY=0 turns it off). An existing --output is never
+overwritten: NAME-2 is written beside it.
 The editor needs mpv for the preview and ffmpeg for everything else;
 captions need nirudictate.";
 
@@ -297,7 +300,10 @@ fn export_cli(args: &[String], i: usize) -> Result<(), String> {
             Ok(path) => format!("Saved {}", path.display()),
             Err(e) => e.clone(),
         };
-        let _ = std::process::Command::new("notify-send")
+        let program = std::env::var_os("NIRUCLIP_NOTIFY_SEND")
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "notify-send".into());
+        let _ = std::process::Command::new(program)
             .args(["-a", "NIRUCLIP", "NIRUCLIP", &body])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

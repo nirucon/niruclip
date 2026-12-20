@@ -666,6 +666,19 @@ fn key_colour_of(rgb: &[u8], w: usize, h: usize) -> Option<u32> {
     Some((((r / n) as u32) << 16) | (((g / n) as u32) << 8) | (b / n) as u32)
 }
 
+/// The largest rectangle of a shape (width / height) centred in an area
+/// (no shape: the area).
+fn shaped(area: Rect, ratio: Option<f64>) -> Rect {
+    let Some(ratio) = ratio else { return area };
+    let (aw, ah) = (f64::from(area.w.max(1)), f64::from(area.h.max(1)));
+    let (w, h) = if aw / ah > ratio {
+        ((ah * ratio).round() as i32, area.h)
+    } else {
+        (area.w, (aw / ratio).round() as i32)
+    };
+    Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
+}
+
 fn palette_index(list: &[(u32, &str)], colour: u32) -> usize {
     list.iter().position(|(c, _)| *c == colour).unwrap_or(0)
 }
@@ -1799,6 +1812,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
     let mut video_mapped = false;
     let mut main_hidden = false;
     let mut video_geometry = Rect::default();
+    let mut panscan = false;
     let mut full = false;
     let mut title = String::new();
     let fd = {
@@ -1915,6 +1929,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
                     match Mpv::start(video, &runtime) {
                         Ok(m) => {
                             st.mpv = Some(m);
+                            panscan = false;
                             st.live_voice = 255;
                             st.reload(true);
                         }
@@ -1948,7 +1963,17 @@ pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
                 st.say("Full screen: click plays or pauses, Esc or a double click comes back");
             }
         }
-        let video_rect = if full { Rect::new(0, 0, w, h) } else { l.video };
+        let area = if full { Rect::new(0, 0, w, h) } else { l.video };
+        // A film of its own shape (9:16, 1:1, ...): the picture shows in that
+        // frame, filled and centred (keyframed positions show in P).
+        let video_rect = shaped(area, st.project.aspect_ratio());
+        let pan = st.project.aspect > 0;
+        if pan != panscan {
+            if let Some(m) = &mut st.mpv {
+                m.set("panscan", serde_json::json!(if pan { 1.0 } else { 0.0 }));
+                panscan = pan;
+            }
+        }
         if video_rect != video_geometry {
             video_geometry = video_rect;
             refresh = true;
